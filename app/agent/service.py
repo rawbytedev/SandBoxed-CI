@@ -205,24 +205,27 @@ class RunManager:
 
             if fix_result.get("status") == "fixed":
                 # Optional: publish branch (no PR auto-created; token scope may be limited)
-                if settings.github_token and run.repo_url.startswith("https://github.com/"):
-                    await self._emit(run, "Publishing fix branch to GitHub (best effort)...", step="publish")
-                    publish_cmd = (
-                        f"cd {repo_dir} && "
-                        f"git config user.name 'sandboxed-ci-bot' && "
-                        f"git config user.email 'sandboxed-ci-bot@users.noreply.github.com' && "
-                        f"git checkout -b {sh_quote('sandboxed-ci/fix-' + run.id)} && "
-                        "git add -A && "
-                        f"git commit -m {sh_quote('fix: automated repair for ' + run.id)} && "
-                        f"git push {sh_quote(run.repo_url.replace('https://github.com/', 'https://x-access-token:' + settings.github_token + '@github.com/', 1))} HEAD:{sh_quote('sandboxed-ci/fix-' + run.id)}"
-                    )
-                    display_publish = publish_cmd.replace(settings.github_token, '[REDACTED]') if settings.github_token else publish_cmd
-                    out, code = await self._run_cmd(run, provider, sandbox_id, publish_cmd, step="publish", timeout=180, check=False, display_command=display_publish)
-                    if code == 0:
-                        run.result['published_branch'] = f"sandboxed-ci/fix-{run.id}"
-                        await self._emit(run, f"Pushed branch sandboxed-ci/fix-{run.id}", level=EventLevel.SUCCESS, step="publish")
-                    else:
-                        await self._emit(run, f"Branch push skipped/failed (non-fatal): {(out or '')[-500:]}", level=EventLevel.ERROR, step="publish")
+                try:
+                    if settings.github_token and run.repo_url.startswith("https://github.com/"):
+                        await self._emit(run, "Publishing fix branch to GitHub (best effort)...", step="publish")
+                        publish_cmd = (
+                            f"cd {repo_dir} && "
+                            f"git config user.name 'sandboxed-ci-bot' && "
+                            f"git config user.email 'sandboxed-ci-bot@users.noreply.github.com' && "
+                            f"git checkout -b {sh_quote('sandboxed-ci/fix-' + run.id)} && "
+                            "git add -A && "
+                            f"git commit -m {sh_quote('fix: automated repair for ' + run.id)} && "
+                            f"git push {sh_quote(run.repo_url.replace('https://github.com/', 'https://x-access-token:' + settings.github_token + '@github.com/', 1))} HEAD:{sh_quote('sandboxed-ci/fix-' + run.id)}"
+                        )
+                        display_publish = publish_cmd.replace(settings.github_token, '[REDACTED]') if settings.github_token else publish_cmd
+                        out, code = await self._run_cmd(run, provider, sandbox_id, publish_cmd, step="publish", timeout=180, check=False, display_command=display_publish)
+                        if code == 0:
+                            run.result['published_branch'] = f"sandboxed-ci/fix-{run.id}"
+                            await self._emit(run, f"Pushed branch sandboxed-ci/fix-{run.id}", level=EventLevel.SUCCESS, step="publish")
+                        else:
+                            await self._emit(run, f"Branch push skipped/failed (non-fatal): {(out or '')[-500:]}", level=EventLevel.ERROR, step="publish")
+                except Exception as pub_e:
+                    await self._emit(run, f"Publish step error (non-fatal): {self._redact(str(pub_e))}", level=EventLevel.ERROR, step="publish")
                 run.status = RunStatus.SUCCEEDED
                 await self._emit(run, "Fix verified: tests now pass.", type="done", level=EventLevel.SUCCESS, step="done", data={"status": run.status.value})
             else:
@@ -366,8 +369,8 @@ class RunManager:
             await self._run_cmd(run, provider, sandbox_id, bootstrap, step="verify", timeout=300, check=False)
             out, code = await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && python3 -m pytest -q", step="verify", timeout=300, check=False)
         if code == 0:
-            return {"status": "fixed", "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000]}
-        return {"status": "failed", "error": "tests_still_failing", "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000]}
+            return {"status": "fixed", "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000:]}
+        return {"status": "failed", "error": "tests_still_failing", "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000:]}
 
 
 def _build_fix_prompt(*, repo_url: str, issue_text: str, command: str, reproduction_output: str, context: str) -> str:
