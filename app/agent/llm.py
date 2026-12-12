@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,18 +40,29 @@ class GeminiClient:
                 "responseMimeType": "application/json",
             },
         }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(url, params=params, json=payload)
-        if resp.status_code >= 400:
-            # Do not include the URL (contains key) in errors.
-            detail = resp.text[:1200]
-            raise LLMError(f"Gemini API error {resp.status_code}: {detail}")
-
-        data = resp.json()
-        text = _extract_text(data)
-        if not text:
-            raise LLMError("Gemini API returned no text output")
-        return LLMResponse(text=text, raw=data)
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    resp = await client.post(url, params=params, json=payload)
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    detail = resp.text[:800]
+                    last_err = LLMError(f"Gemini API error {resp.status_code}: {detail}")
+                    await asyncio.sleep(2 * (attempt + 1))
+                    continue
+                if resp.status_code >= 400:
+                    detail = resp.text[:1200]
+                    raise LLMError(f"Gemini API error {resp.status_code}: {detail}")
+                data = resp.json()
+                text = _extract_text(data)
+                if not text:
+                    raise LLMError("Gemini API returned no text output")
+                return LLMResponse(text=text, raw=data)
+            except httpx.HTTPError as e:
+                last_err = LLMError(f"Gemini request failed: {e}")
+                await asyncio.sleep(2 * (attempt + 1))
+        assert last_err is not None
+        raise last_err
 
 
 def _extract_text(data: dict[str, Any]) -> str:
