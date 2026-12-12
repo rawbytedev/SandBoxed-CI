@@ -67,6 +67,13 @@ class RunManager:
             RunEvent(type=type, message=message, level=level.value, step=step, data=data or {})
         )
 
+    def _redact(self, text: str) -> str:
+        redacted = text
+        for secret in [settings.github_token, settings.gemini_api_key, settings.sandcovery_api_key]:
+            if secret:
+                redacted = redacted.replace(secret, "[REDACTED]")
+        return redacted
+
     async def _run_cmd(
         self,
         run: RunState,
@@ -77,12 +84,15 @@ class RunManager:
         step: str,
         timeout: int = 120,
         check: bool = True,
+        display_command: str | None = None,
     ) -> tuple[str, int]:
-        await self._emit(run, f"$ {command}", type="command", level=EventLevel.COMMAND, step=step, data={"command": command})
+        shown = display_command or command
+        await self._emit(run, f"$ {self._redact(shown)}", type="command", level=EventLevel.COMMAND, step=step, data={"command": self._redact(shown)})
         res = await provider.exec(sandbox_id, command, timeout_seconds=timeout)
         output = res.output or "(no output)"
         level = EventLevel.OUTPUT if res.ok else EventLevel.ERROR
         preview = output if len(output) <= 6000 else output[:6000] + "\n... (truncated)"
+        preview = self._redact(preview)
         await self._emit(
             run,
             preview,
@@ -92,7 +102,7 @@ class RunManager:
             data={"exit_code": res.exit_code, "duration_ms": res.duration_ms},
         )
         if check and not res.ok:
-            raise RuntimeError(f"Command failed (exit {res.exit_code}): {command}\n{preview}")
+            raise RuntimeError(f"Command failed (exit {res.exit_code}): {self._redact(shown)}\n{preview}")
         return output, res.exit_code
 
     async def _execute(self, run: RunState) -> None:
@@ -126,8 +136,16 @@ class RunManager:
             await self._run_cmd(run, provider, sandbox_id, setup_cmd, step="setup", timeout=180)
 
             await self._emit(run, "Cloning repository...", step="clone")
-            clone_cmd = f"rm -rf {repo_dir} && git clone --depth 1 {sh_quote(run.repo_url)} {repo_dir} && echo CLONED"
-            await self._run_cmd(run, provider, sandbox_id, clone_cmd, step="clone", timeout=180)
+            clone_url = run.repo_url
+            display_clone = clone_cmd = None
+            # If a GitHub token is configured, use it for private/repo-scoped access (redact in logs).
+            if settings.github_token and clone_url.startswith("https://github.com/"):
+                auth_url = clone_url.replace("https://github.com/", f"https://x-access-token:{settings.github_token}@github.com/", 1)
+                clone_cmd = f"rm -rf {repo_dir} && git clone --depth 1 {sh_quote(auth_url)} {repo_dir} && echo CLONED"
+                display_clone = f"rm -rf {repo_dir} && git clone --depth 1 {sh_quote(clone_url)} {repo_dir} && echo CLONED"
+            else:
+                clone_cmd = f"rm -rf {repo_dir} && git clone --depth 1 {sh_quote(clone_url)} {repo_dir} && echo CLONED"
+            await self._run_cmd(run, provider, sandbox_id, clone_cmd, step="clone", timeout=180, display_command=display_clone)
 
             # 2) Install deps (best-effort heuristic) then run tests.
             await self._emit(run, "Detecting project and installing dependencies...", step="deps")
@@ -173,6 +191,25 @@ class RunManager:
 
             if fix_result.get("status") == "fixed":
                 run.status = RunStatus.SUCCEEDED
+                # Optional: publish branch (no PR auto-created; token scope may be limited)
+                if settings.github_token and run.repo_url.startswith("https://github.com/"):
+                    await self._emit(run, "Publishing fix branch to GitHub (best effort)...", step="publish")
+                    publish_cmd = (
+                        f"cd {repo_dir} && "
+                        f"git config user.name 'sandboxed-ci-bot' && "
+                        f"git config user.email 'sandboxed-ci-bot@users.noreply.github.com' && "
+                        f"git checkout -b {sh_quote('sandboxed-ci/fix-' + run.id)} && "
+                        "git add -A && "
+                        f"git commit -m {sh_quote('fix: automated repair for ' + run.id)} && "
+                        f"git push {sh_quote(run.repo_url.replace('https://github.com/', 'https://x-access-token:' + settings.github_token + '@github.com/', 1))} HEAD:{sh_quote('sandboxed-ci/fix-' + run.id)}"
+                    )
+                    display_publish = publish_cmd.replace(settings.github_token, '[REDACTED]') if settings.github_token else publish_cmd
+                    out, code = await self._run_cmd(run, provider, sandbox_id, publish_cmd, step="publish", timeout=180, check=False, display_command=display_publish)
+                    if code == 0:
+                        run.result['published_branch'] = f"sandboxed-ci/fix-{run.id}"
+                        await self._emit(run, f"Pushed branch sandboxed-ci/fix-{run.id}", level=EventLevel.SUCCESS, step="publish")
+                    else:
+                        await self._emit(run, f"Branch push skipped/failed (non-fatal): {out[-500:]}", level=EventLevel.ERROR, step="publish")
                 await self._emit(run, "Fix verified: tests now pass.", type="done", level=EventLevel.SUCCESS, step="done", data={"status": run.status.value})
             else:
                 run.status = RunStatus.FAILED
