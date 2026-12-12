@@ -151,6 +151,8 @@ class RunManager:
             await self._emit(run, "Detecting project and installing dependencies...", step="deps")
             deps_cmd = (
                 f"cd {repo_dir} && "
+                "python3 -m pip --version >/dev/null 2>&1 || "
+                "(python3 -m ensurepip --upgrade >/tmp/sbci_ensurepip.log 2>&1 || sudo yum install -y python3-pip >/tmp/sbci_yumpip.log 2>&1 || true); "
                 "if [ -f requirements.txt ]; then python3 -m pip install -r requirements.txt; "
                 "elif [ -f pyproject.toml ]; then python3 -m pip install -e . || python3 -m pip install pytest; "
                 "elif [ -f package.json ]; then npm install; "
@@ -164,6 +166,18 @@ class RunManager:
             await self._emit(run, "Running reproduction/test command...", step="reproduce")
             test_cmd = f"cd {repo_dir} && {run.command}"
             repro_output, repro_exit = await self._run_cmd(run, provider, sandbox_id, test_cmd, step="reproduce", timeout=300, check=False)
+            if repro_exit != 0 and ("pytest: command not found" in (repro_output or "") or "No module named pytest" in (repro_output or "")):
+                await self._emit(run, "pytest missing for reproduction; bootstrapping pip/pytest and retrying once...", step="reproduce", level=EventLevel.INFO)
+                bootstrap = (
+                    f"cd {repo_dir} && "
+                    "(python3 -m pytest --version >/dev/null 2>&1) || "
+                    "(python3 -m pip install pytest -q >/tmp/sbci_pip.log 2>&1 || "
+                    " (python3 -m ensurepip --upgrade >/tmp/sbci_ensurepip.log 2>&1 && python3 -m pip install pytest -q >/tmp/sbci_pip.log 2>&1) || "
+                    " (sudo yum install -y python3-pip >/tmp/sbci_yumpip.log 2>&1 && python3 -m pip install pytest -q >/tmp/sbci_pip.log 2>&1)); "
+                    "python3 -m pytest --version"
+                )
+                await self._run_cmd(run, provider, sandbox_id, bootstrap, step="deps", timeout=300, check=False)
+                repro_output, repro_exit = await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && python3 -m pytest -q", step="reproduce", timeout=300, check=False)
             reproduction_failed = repro_exit != 0
             run.result["reproduction"] = {
                 "status": "failed" if reproduction_failed else "passed",
@@ -339,12 +353,20 @@ class RunManager:
         await self._emit(run, "Re-running tests after fix...", step="verify")
         verify_cmd = f"cd {repo_dir} && {run.command}"
         out, code = await self._run_cmd(run, provider, sandbox_id, verify_cmd, step="verify", timeout=300, check=False)
-        if code != 0 and "pytest: command not found" in out:
-            await self._emit(run, "pytest not found in sandbox; retrying with python3 -m pytest -q", step="verify", level=EventLevel.INFO)
+        if code != 0 and ("pytest: command not found" in (out or "") or "No module named pytest" in (out or "")):
+            await self._emit(run, "pytest not found in sandbox; installing and retrying...", step="verify", level=EventLevel.INFO)
+            bootstrap = (
+                f"cd {repo_dir} && "
+                "python3 -m pip install pytest -q >/tmp/sbci_pip.log 2>&1 || "
+                "(python3 -m ensurepip --upgrade >/tmp/sbci_ensurepip.log 2>&1 && python3 -m pip install pytest -q >/tmp/sbci_pip.log 2>&1) || "
+                "(sudo yum install -y python3-pip >/tmp/sbci_yumpip.log 2>&1 && python3 -m pip install pytest -q >/tmp/sbci_pip.log 2>&1); "
+                "python3 -m pytest --version"
+            )
+            await self._run_cmd(run, provider, sandbox_id, bootstrap, step="verify", timeout=300, check=False)
             out, code = await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && python3 -m pytest -q", step="verify", timeout=300, check=False)
         if code == 0:
-            return {"status": "fixed", "analysis": analysis, "commands": commands, "verify_output": out[-4000]}
-        return {"status": "failed", "error": "tests_still_failing", "analysis": analysis, "commands": commands, "verify_output": out[-4000]}
+            return {"status": "fixed", "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000]}
+        return {"status": "failed", "error": "tests_still_failing", "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000]}
 
 
 def _build_fix_prompt(*, repo_url: str, issue_text: str, command: str, reproduction_output: str, context: str) -> str:

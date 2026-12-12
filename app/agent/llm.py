@@ -43,7 +43,7 @@ class GeminiClient:
             resp = await client.post(url, params=params, json=payload)
         if resp.status_code >= 400:
             # Do not include the URL (contains key) in errors.
-            detail = resp.text[:800]
+            detail = resp.text[:1200]
             raise LLMError(f"Gemini API error {resp.status_code}: {detail}")
 
         data = resp.json()
