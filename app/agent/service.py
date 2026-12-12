@@ -204,7 +204,6 @@ class RunManager:
             run.result["fix"] = fix_result
 
             if fix_result.get("status") == "fixed":
-                run.status = RunStatus.SUCCEEDED
                 # Optional: publish branch (no PR auto-created; token scope may be limited)
                 if settings.github_token and run.repo_url.startswith("https://github.com/"):
                     await self._emit(run, "Publishing fix branch to GitHub (best effort)...", step="publish")
@@ -223,7 +222,8 @@ class RunManager:
                         run.result['published_branch'] = f"sandboxed-ci/fix-{run.id}"
                         await self._emit(run, f"Pushed branch sandboxed-ci/fix-{run.id}", level=EventLevel.SUCCESS, step="publish")
                     else:
-                        await self._emit(run, f"Branch push skipped/failed (non-fatal): {out[-500:]}", level=EventLevel.ERROR, step="publish")
+                        await self._emit(run, f"Branch push skipped/failed (non-fatal): {(out or '')[-500:]}", level=EventLevel.ERROR, step="publish")
+                run.status = RunStatus.SUCCEEDED
                 await self._emit(run, "Fix verified: tests now pass.", type="done", level=EventLevel.SUCCESS, step="done", data={"status": run.status.value})
             else:
                 run.status = RunStatus.FAILED
@@ -336,10 +336,11 @@ class RunManager:
             return {"status": "failed", "error": "no_fix_commands", "analysis": analysis, "raw": resp.text[:4000]}
 
         # Apply proposed commands in sandbox.
-        await self._emit(run, f"Applying {len(commands)} fix command(s) in sandbox...", step="fix")
-        for i, cmd in enumerate(commands, start=1):
-            if not isinstance(cmd, str) or not cmd.strip():
-                continue
+        safe_commands = [c for c in commands if isinstance(c, str) and c.strip()]
+        if not safe_commands:
+            return {"status": "failed", "error": "no_executable_commands", "analysis": analysis, "raw": resp.text[:2000]}
+        await self._emit(run, f"Applying {len(safe_commands)} fix command(s) in sandbox...", step="fix")
+        for i, cmd in enumerate(safe_commands, start=1):
             # Run in repo dir by default.
             wrapped = f"cd {repo_dir} && {cmd}"
             out, code = await self._run_cmd(run, provider, sandbox_id, wrapped, step="fix", timeout=180, check=False)
