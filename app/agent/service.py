@@ -330,7 +330,7 @@ class RunManager:
             wrapped = f"cd {repo_dir} && {cmd}"
             out, code = await self._run_cmd(run, provider, sandbox_id, wrapped, step="fix", timeout=180, check=False)
             if code != 0:
-                return {"status": "failed", "error": f"fix_command_failed:{i}", "analysis": analysis, "failed_command": cmd, "output": out[-2000]}
+                return {"status": "failed", "error": f"fix_command_failed:{i}", "analysis": analysis, "failed_command": cmd, "output": (out or '')[-2000]}
 
         # Show diff for visibility.
         await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && (git diff --stat && echo '---' && git diff | sed -n '1,240p') || true", step="fix", timeout=60, check=False)
@@ -339,6 +339,9 @@ class RunManager:
         await self._emit(run, "Re-running tests after fix...", step="verify")
         verify_cmd = f"cd {repo_dir} && {run.command}"
         out, code = await self._run_cmd(run, provider, sandbox_id, verify_cmd, step="verify", timeout=300, check=False)
+        if code != 0 and "pytest: command not found" in out:
+            await self._emit(run, "pytest not found in sandbox; retrying with python3 -m pytest -q", step="verify", level=EventLevel.INFO)
+            out, code = await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && python3 -m pytest -q", step="verify", timeout=300, check=False)
         if code == 0:
             return {"status": "fixed", "analysis": analysis, "commands": commands, "verify_output": out[-4000]}
         return {"status": "failed", "error": "tests_still_failing", "analysis": analysis, "commands": commands, "verify_output": out[-4000]}
