@@ -289,7 +289,7 @@ class RunManager:
         )
         await self._emit(run, f"Requesting fix proposal from Gemini ({settings.gemini_model})...", step="fix")
         try:
-            resp = await client.generate(prompt, temperature=0.2, max_output_tokens=1800)
+            resp = await client.generate(prompt, temperature=0.1, max_output_tokens=2400)
         except Exception as e:
             await self._emit(run, f"LLM request failed: {e}", level=EventLevel.ERROR, step="fix")
             return {"status": "failed", "error": f"LLM request failed: {e}"}
@@ -297,7 +297,25 @@ class RunManager:
         plan = _parse_fix_plan(resp.text)
         analysis = plan.get("analysis") or "(no analysis provided)"
         commands = plan.get("commands") or []
-        await self._emit(run, f"LLM analysis:\n{analysis[:3000]}", level=EventLevel.INFO, step="fix", data={"plan": plan})
+        await self._emit(run, f"LLM analysis:\n{analysis[:3000]}", level=EventLevel.INFO, step="fix", data={"plan": {**plan, "raw_len": len(resp.text)}})
+
+        if not commands:
+            # Fallback: ask for shell commands only when JSON was truncated/malformed.
+            await self._emit(run, "LLM JSON was incomplete; retrying for shell-only fix commands...", level=EventLevel.ERROR, step="fix")
+            retry_prompt = (
+                "Return ONLY a JSON object with key 'commands' as an array of 1-3 shell commands. "
+                "No analysis text. No markdown. Commands run in repo root on Linux. "
+                "Fix the bug with minimal source change.\n\n"
+                f"Issue: {run.issue_text[:500]}\nCommand: {run.command}\nFailure:\n{reproduction_output[-2000:]}"
+            )
+            try:
+                resp2 = await client.generate(retry_prompt, temperature=0.0, max_output_tokens=600)
+                plan2 = _parse_fix_plan(resp2.text)
+                commands = plan2.get("commands") or []
+                if commands:
+                    plan = plan2
+            except Exception as e:
+                await self._emit(run, f"LLM retry failed: {e}", level=EventLevel.ERROR, step="fix")
 
         if not commands:
             await self._emit(run, "LLM did not return executable fix commands.", level=EventLevel.ERROR, step="fix")
@@ -329,22 +347,19 @@ class RunManager:
 def _build_fix_prompt(*, repo_url: str, issue_text: str, command: str, reproduction_output: str, context: str) -> str:
     issue = issue_text.strip() or "(no issue description provided)"
     return f"""You are an autonomous CI repair agent. A repository test/command is failing in a clean sandbox.
-Your job: propose a minimal, safe fix.
+Propose a minimal, safe fix.
 
-Return ONLY valid JSON (no markdown fences) with this schema:
-{{
-  "analysis": "short root-cause analysis",
-  "commands": ["shell command 1", "shell command 2"]
-}}
+Return ONLY valid JSON (no markdown fences) with this exact schema:
+{{"analysis":"short root cause","commands":["shell command 1"]}}
 
 Rules:
 - commands run inside the repository working directory on Linux.
 - use standard tools (python, sed, cat, tee, printf, git, apply patches via python -c, etc.).
 - do NOT use interactive editors.
-- keep the fix minimal.
-- prefer editing source files, not tests, unless the test is clearly wrong.
-- max 6 commands.
-- if you need to write a file, use a here-document or python -c.
+- keep the fix minimal and prefer editing source files, not tests.
+- max 3 commands. Each command must be short.
+- if you need to edit a file, prefer a single python -c one-liner or sed.
+- do not reinstall dependencies.
 
 Repository: {repo_url}
 Issue/bug report:
@@ -354,10 +369,10 @@ Failing command:
 {command}
 
 Failure output (truncated):
-{reproduction_output[-6000:]}
+{reproduction_output[-4000:]}
 
 Repository context (truncated):
-{context[-8000:]}
+{context[-5000:]}
 """
 
 

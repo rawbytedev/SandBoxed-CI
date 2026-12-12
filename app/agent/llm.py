@@ -36,6 +36,7 @@ class GeminiClient:
             "generationConfig": {
                 "temperature": temperature,
                 "maxOutputTokens": max_output_tokens,
+                "responseMimeType": "application/json",
             },
         }
         async with httpx.AsyncClient(timeout=self.timeout) as client:
