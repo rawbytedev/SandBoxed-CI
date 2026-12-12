@@ -2,9 +2,9 @@
 
 **SandBoxed-CI** is an autonomous CI debugging agent for the [Agent Stack 48 hackathon](https://lablab.build/ai-hackathons/agent-stack-48-ai-agents-hackathon).
 
-It takes a repository + a reproduction command (and optional bug report), spins up an isolated **Sandcovery** sandbox, clones the repo, installs dependencies, runs the reproduction command, and streams live progress to a web UI. The next milestone adds an LLM-driven patch/fix loop and automatic GitHub PR creation.
+It takes a repository + a reproduction command (and optional bug report), spins up an isolated **Sandcovery** sandbox, clones the repo, installs dependencies, runs the reproduction command, and (when Gemini is configured) asks the LLM for a minimal fix, applies it in the sandbox, and re-runs tests. Progress is streamed live to a web UI.
 
-## What works now (MVP scaffold)
+## What works now (MVP)
 
 - **FastAPI backend** with a run manager and per-run event stream (SSE)
 - **Provider-agnostic sandbox interface** (`app/sandbox/base.py`) with:
@@ -12,7 +12,7 @@ It takes a repository + a reproduction command (and optional bug report), spins 
   - `MockSandboxProvider` (local/demo mode, no external calls)
 - **Live dashboard UI** to start runs and watch sandbox logs/commands in real time
 - **Sandbox connectivity test** endpoint/button (create → exec → destroy)
-- **Core agent flow**: provision sandbox → install git if needed → clone repo → detect/install deps → run reproduction command → cleanup
+- **Core agent flow**: provision sandbox → install git if needed → clone repo → detect/install deps → run reproduction command → collect context → LLM-proposed fix commands → re-run tests → cleanup
 
 ## Architecture
 
@@ -29,7 +29,7 @@ Browser UI (static)  --POST /api/runs-->  FastAPI RunManager
                                          |
                                          v
                                  Sandcovery sandbox VM
-                            (git clone / install / test)
+                            (git clone / install / test / patch)
 ```
 
 ## Project layout
@@ -37,10 +37,11 @@ Browser UI (static)  --POST /api/runs-->  FastAPI RunManager
 ```text
 app/
   main.py                # FastAPI app + API routes + static UI serving
-  config.py              # env settings
+  config.py              # env settings (pydantic-settings)
   agent/
     events.py            # RunEvent + EventBus (SSE pub/sub)
-    service.py           # RunManager + agent execution flow
+    llm.py               # Minimal Gemini REST client
+    service.py           # RunManager + agent execution/fix loop
   sandbox/
     base.py              # SandboxProvider protocol + result models
     sandcovery.py        # Sandcovery REST implementation
@@ -62,6 +63,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+> Note: this project uses `pydantic-settings` (declared in `requirements.txt`). Install deps inside the venv before running the app.
+
 ### 2) Configure environment
 
 ```bash
@@ -75,18 +78,29 @@ Required for real sandbox runs:
 
 Optional (for upcoming milestones):
 
-- `GEMINI_API_KEY` (LLM patch generation)
+- `GEMINI_API_KEY` (LLM patch generation / fix loop)
 - `GITHUB_TOKEN` (push branch / open PR)
 
 If no `SANDCOVERY_API_KEY` is set, the app falls back to **demo mode** (mock sandbox) so the UI/flow can be developed without consuming credits.
 
 ### 3) Run the app
 
+Use the **venv** Python/uvicorn (recommended):
+
 ```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+source .venv/bin/activate
+python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+# or
+.venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 Open http://localhost:8000
+
+## Why `uvicorn ...` may fail but `python -m uvicorn ...` works
+
+If `uvicorn` resolves to a system binary (e.g. `/usr/bin/uvicorn`), that script may use the system Python and ignore your venv/user site packages (on this machine it is shebanged as `#!/usr/bin/python3 -sP`). The app's dependencies (`fastapi`, `pydantic-settings`, etc.) are installed in `.venv`, so the system uvicorn cannot import them.
+
+`python -m uvicorn ...` works when `python` is the venv interpreter (after `source .venv/bin/activate`) because module resolution uses that interpreter's environment. To be explicit, run `.venv/bin/python -m uvicorn ...` or `.venv/bin/uvicorn ...`.
 
 ## Sandcovery notes (from live API test)
 
@@ -110,13 +124,7 @@ Validated against Sandcovery API (Dec 2026):
 
 ## Next milestones
 
-1. **LLM fix loop**: feed failure logs + relevant files to Gemini, propose patch, apply in sandbox, re-run tests
+1. **Harden LLM fix loop**: better file targeting, multi-iteration retries, safer command guardrails
 2. **GitHub PR creation**: branch, commit, push, open PR with root-cause summary
-3. **Better repo understanding**: file browsing/search tools (or `run_shell_command`-only strategy) for targeted patches
+3. **Better repo understanding**: targeted file reads/diffs via shell commands (no custom file-edit tool reinvented)
 4. **Demo hardening**: curated failing-repo scenario + recorded fallback demo
-
-## Hackathon track fit
-
-- **Track:** Specialized AI Agents / Tools & Toolkits
-- **Sponsor tech:** Sandcovery (ephemeral sandbox execution)
-- **Value:** safe, reproducible, automated CI bug diagnosis with auditable command logs

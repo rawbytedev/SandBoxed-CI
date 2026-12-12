@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import traceback
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 from app.agent.events import EventBus, EventLevel, RunEvent, RunStatus
+from app.agent.llm import GeminiClient, LLMError
+from app.config import settings
 from app.sandbox.base import SandboxProvider
 from app.sandbox.factory import get_sandbox_provider
 
@@ -63,12 +67,21 @@ class RunManager:
             RunEvent(type=type, message=message, level=level.value, step=step, data=data or {})
         )
 
-    async def _run_cmd(self, run: RunState, provider: SandboxProvider, sandbox_id: str, command: str, *, step: str, timeout: int = 120) -> str:
+    async def _run_cmd(
+        self,
+        run: RunState,
+        provider: SandboxProvider,
+        sandbox_id: str,
+        command: str,
+        *,
+        step: str,
+        timeout: int = 120,
+        check: bool = True,
+    ) -> tuple[str, int]:
         await self._emit(run, f"$ {command}", type="command", level=EventLevel.COMMAND, step=step, data={"command": command})
         res = await provider.exec(sandbox_id, command, timeout_seconds=timeout)
         output = res.output or "(no output)"
         level = EventLevel.OUTPUT if res.ok else EventLevel.ERROR
-        # Truncate very long output for the event stream.
         preview = output if len(output) <= 6000 else output[:6000] + "\n... (truncated)"
         await self._emit(
             run,
@@ -78,14 +91,15 @@ class RunManager:
             step=step,
             data={"exit_code": res.exit_code, "duration_ms": res.duration_ms},
         )
-        if not res.ok:
+        if check and not res.ok:
             raise RuntimeError(f"Command failed (exit {res.exit_code}): {command}\n{preview}")
-        return output
+        return output, res.exit_code
 
     async def _execute(self, run: RunState) -> None:
         run.status = RunStatus.RUNNING
         provider = get_sandbox_provider()
         sandbox_id: str | None = None
+        repo_dir = "/tmp/sbci_repo"
         try:
             await self._emit(run, "Run started. Provisioning sandbox...", step="provision")
             sandbox = await provider.create()
@@ -105,14 +119,13 @@ class RunManager:
             setup_cmd = (
                 "set -e; "
                 "if ! command -v git >/dev/null 2>&1; then "
-                "  (sudo yum install -y git || sudo apt-get update && sudo apt-get install -y git) >/tmp/sbci_git_install.log 2>&1; "
+                "  (sudo yum install -y git || (sudo apt-get update && sudo apt-get install -y git)) >/tmp/sbci_git_install.log 2>&1; "
                 "fi; "
-                "git --version"
+                "git --version && python3 --version"
             )
             await self._run_cmd(run, provider, sandbox_id, setup_cmd, step="setup", timeout=180)
 
             await self._emit(run, "Cloning repository...", step="clone")
-            repo_dir = "/tmp/sbci_repo"
             clone_cmd = f"rm -rf {repo_dir} && git clone --depth 1 {sh_quote(run.repo_url)} {repo_dir} && echo CLONED"
             await self._run_cmd(run, provider, sandbox_id, clone_cmd, step="clone", timeout=180)
 
@@ -121,11 +134,10 @@ class RunManager:
             deps_cmd = (
                 f"cd {repo_dir} && "
                 "if [ -f requirements.txt ]; then python3 -m pip install -r requirements.txt; "
-                "elif [ -f pyproject.toml ]; then python3 -m pip install -e . || true; "
+                "elif [ -f pyproject.toml ]; then python3 -m pip install -e . || python3 -m pip install pytest; "
                 "elif [ -f package.json ]; then npm install; "
                 "else echo 'No dependency manifest detected; skipping.'; fi"
             )
-            # Deps may fail in constrained envs; treat as non-fatal but report.
             try:
                 await self._run_cmd(run, provider, sandbox_id, deps_cmd, step="deps", timeout=300)
             except Exception as e:
@@ -133,21 +145,39 @@ class RunManager:
 
             await self._emit(run, "Running reproduction/test command...", step="reproduce")
             test_cmd = f"cd {repo_dir} && {run.command}"
-            # Reproduction may fail (that's the point) - capture but don't abort the whole run.
-            try:
-                output = await self._run_cmd(run, provider, sandbox_id, test_cmd, step="reproduce", timeout=300)
-                run.result["reproduction"] = {"status": "passed", "output": output[-4000:]}
+            repro_output, repro_exit = await self._run_cmd(run, provider, sandbox_id, test_cmd, step="reproduce", timeout=300, check=False)
+            reproduction_failed = repro_exit != 0
+            run.result["reproduction"] = {
+                "status": "failed" if reproduction_failed else "passed",
+                "exit_code": repro_exit,
+                "output": repro_output[-4000:],
+            }
+            if not reproduction_failed:
                 await self._emit(run, "Tests passed (no failing reproduction detected).", level=EventLevel.SUCCESS, step="reproduce")
-            except Exception as e:
-                run.result["reproduction"] = {"status": "failed", "output": str(e)[-4000:]}
-                await self._emit(run, "Failure reproduced (tests failing as expected). Agent would propose a fix next.", level=EventLevel.INFO, step="reproduce")
+                run.status = RunStatus.SUCCEEDED
+                await self._emit(run, "Run completed (nothing to fix).", type="done", level=EventLevel.SUCCESS, step="done", data={"status": run.status.value})
+                return
 
-            # 3) Placeholder for LLM fix loop (next phase). For now we record a planned action.
-            await self._emit(run, "Planning fix (LLM patch step will be wired next)...", step="fix")
-            await self._emit(run, "No automated patch applied in this milestone. Skipping PR creation.", step="fix")
+            await self._emit(run, "Failure reproduced. Collecting context for LLM analysis...", level=EventLevel.INFO, step="analyze")
+            context = await self._collect_context(run, provider, sandbox_id, repo_dir)
 
-            run.status = RunStatus.SUCCEEDED
-            await self._emit(run, "Run completed.", type="done", level=EventLevel.SUCCESS, step="done", data={"status": run.status.value})
+            fix_result = await self._llm_fix_loop(
+                run=run,
+                provider=provider,
+                sandbox_id=sandbox_id,
+                repo_dir=repo_dir,
+                reproduction_output=repro_output,
+                context=context,
+            )
+            run.result["fix"] = fix_result
+
+            if fix_result.get("status") == "fixed":
+                run.status = RunStatus.SUCCEEDED
+                await self._emit(run, "Fix verified: tests now pass.", type="done", level=EventLevel.SUCCESS, step="done", data={"status": run.status.value})
+            else:
+                run.status = RunStatus.FAILED
+                run.error = fix_result.get("error") or "Reproduction failed and no verified fix was produced."
+                await self._emit(run, run.error, type="done", level=EventLevel.ERROR, step="done", data={"status": run.status.value})
         except Exception as e:
             run.status = RunStatus.FAILED
             run.error = str(e)
@@ -162,6 +192,160 @@ class RunManager:
                 except Exception as e:
                     await self._emit(run, f"Sandbox cleanup warning: {e}", level=EventLevel.ERROR, step="cleanup")
             await self._emit(run, "Event stream closed.", type="stream_end", level=EventLevel.INFO, step="done")
+
+    async def _collect_context(self, run: RunState, provider: SandboxProvider, sandbox_id: str, repo_dir: str) -> str:
+        """Gather lightweight repo context for the LLM (using shell commands only)."""
+        parts: list[str] = []
+        cmds = [
+            f"cd {repo_dir} && pwd && ls -la | head -80",
+            f"cd {repo_dir} && find . -maxdepth 3 -type f | grep -v '/.git/' | head -120",
+            f"cd {repo_dir} && (git status --short || true)",
+        ]
+        for cmd in cmds:
+            out, _ = await self._run_cmd(run, provider, sandbox_id, cmd, step="analyze", timeout=60, check=False)
+            parts.append(f"$ {cmd}\n{out}")
+        # Include small likely source/test files (best effort).
+        out, _ = await self._run_cmd(
+            run,
+            provider,
+            sandbox_id,
+            f"cd {repo_dir} && for f in $(find . -maxdepth 3 -type f \\( -name '*.py' -o -name '*.ts' -o -name '*.js' -o -name '*.go' -o -name '*.rs' \\) | grep -v '/.git/' | head -8); do echo '===== FILE:' $f; sed -n '1,160p' \"$f\"; done",
+            step="analyze",
+            timeout=60,
+            check=False,
+        )
+        parts.append(out)
+        context = "\n\n".join(parts)
+        return context[-12000:]
+
+    async def _llm_fix_loop(
+        self,
+        *,
+        run: RunState,
+        provider: SandboxProvider,
+        sandbox_id: str,
+        repo_dir: str,
+        reproduction_output: str,
+        context: str,
+    ) -> dict[str, Any]:
+        if not settings.gemini_api_key:
+            await self._emit(
+                run,
+                "GEMINI_API_KEY not configured; skipping LLM fix step. (Reproduction was captured.)",
+                level=EventLevel.ERROR,
+                step="fix",
+            )
+            return {"status": "skipped", "reason": "missing_gemini_api_key"}
+
+        try:
+            client = GeminiClient()
+        except LLMError as e:
+            await self._emit(run, f"LLM unavailable: {e}", level=EventLevel.ERROR, step="fix")
+            return {"status": "skipped", "reason": str(e)}
+
+        prompt = _build_fix_prompt(
+            repo_url=run.repo_url,
+            issue_text=run.issue_text,
+            command=run.command,
+            reproduction_output=reproduction_output,
+            context=context,
+        )
+        await self._emit(run, f"Requesting fix proposal from Gemini ({settings.gemini_model})...", step="fix")
+        try:
+            resp = await client.generate(prompt, temperature=0.2, max_output_tokens=1800)
+        except Exception as e:
+            await self._emit(run, f"LLM request failed: {e}", level=EventLevel.ERROR, step="fix")
+            return {"status": "failed", "error": f"LLM request failed: {e}"}
+
+        plan = _parse_fix_plan(resp.text)
+        analysis = plan.get("analysis") or "(no analysis provided)"
+        commands = plan.get("commands") or []
+        await self._emit(run, f"LLM analysis:\n{analysis[:3000]}", level=EventLevel.INFO, step="fix", data={"plan": plan})
+
+        if not commands:
+            await self._emit(run, "LLM did not return executable fix commands.", level=EventLevel.ERROR, step="fix")
+            return {"status": "failed", "error": "no_fix_commands", "analysis": analysis, "raw": resp.text[:4000]}
+
+        # Apply proposed commands in sandbox.
+        await self._emit(run, f"Applying {len(commands)} fix command(s) in sandbox...", step="fix")
+        for i, cmd in enumerate(commands, start=1):
+            if not isinstance(cmd, str) or not cmd.strip():
+                continue
+            # Run in repo dir by default.
+            wrapped = f"cd {repo_dir} && {cmd}"
+            out, code = await self._run_cmd(run, provider, sandbox_id, wrapped, step="fix", timeout=180, check=False)
+            if code != 0:
+                return {"status": "failed", "error": f"fix_command_failed:{i}", "analysis": analysis, "failed_command": cmd, "output": out[-2000]}
+
+        # Show diff for visibility.
+        await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && (git diff --stat && echo '---' && git diff | sed -n '1,240p') || true", step="fix", timeout=60, check=False)
+
+        # Re-run tests.
+        await self._emit(run, "Re-running tests after fix...", step="verify")
+        verify_cmd = f"cd {repo_dir} && {run.command}"
+        out, code = await self._run_cmd(run, provider, sandbox_id, verify_cmd, step="verify", timeout=300, check=False)
+        if code == 0:
+            return {"status": "fixed", "analysis": analysis, "commands": commands, "verify_output": out[-4000]}
+        return {"status": "failed", "error": "tests_still_failing", "analysis": analysis, "commands": commands, "verify_output": out[-4000]}
+
+
+def _build_fix_prompt(*, repo_url: str, issue_text: str, command: str, reproduction_output: str, context: str) -> str:
+    issue = issue_text.strip() or "(no issue description provided)"
+    return f"""You are an autonomous CI repair agent. A repository test/command is failing in a clean sandbox.
+Your job: propose a minimal, safe fix.
+
+Return ONLY valid JSON (no markdown fences) with this schema:
+{{
+  "analysis": "short root-cause analysis",
+  "commands": ["shell command 1", "shell command 2"]
+}}
+
+Rules:
+- commands run inside the repository working directory on Linux.
+- use standard tools (python, sed, cat, tee, printf, git, apply patches via python -c, etc.).
+- do NOT use interactive editors.
+- keep the fix minimal.
+- prefer editing source files, not tests, unless the test is clearly wrong.
+- max 6 commands.
+- if you need to write a file, use a here-document or python -c.
+
+Repository: {repo_url}
+Issue/bug report:
+{issue}
+
+Failing command:
+{command}
+
+Failure output (truncated):
+{reproduction_output[-6000:]}
+
+Repository context (truncated):
+{context[-8000:]}
+"""
+
+
+def _parse_fix_plan(text: str) -> dict[str, Any]:
+    raw = text.strip()
+    # Strip markdown fences if model includes them.
+    raw = re.sub(r"^```(?:json)?\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw)
+    # Try direct JSON parse first.
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    # Fallback: extract first JSON object.
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return {"analysis": raw[:2000], "commands": []}
 
 
 def sh_quote(value: str) -> str:
