@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SandBoxed-CI — Agentic CI Debugger</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="page-bg"></div>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M4 7.5L12 3L20 7.5V16.5L12 21L4 16.5V7.5Z" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M12 3V21M4 7.5L20 16.5M20 7.5L4 16.5" stroke="currentColor" stroke-width="1.2" opacity="0.7"/>
+            <circle cx="12" cy="12" r="2" fill="currentColor"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">SandBoxed<span class="accent">-CI</span></div>
+          <div class="brand-tag">Autonomous bug reproduction in secure sandboxes</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="pill" id="provider-pill"><span class="dot"></span><span class="pill-text">Connecting...</span></div>
+        <button class="btn btn-ghost" id="test-sandbox-btn" title="Run a quick sandbox connectivity test">Test Sandbox</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="panel panel-left">
+        <div class="panel-header">
+          <div>
+            <p class="eyebrow">New run</p>
+            <h2>Reproduce & Fix a Bug</h2>
+            <p class="panel-sub">Point the agent at a repo and a failing command. It will spin up an isolated Sandcovery sandbox, reproduce the issue, and (next) propose a fix.</p>
+          </div>
+        </div>
+
+        <form id="run-form" class="form">
+          <label class="field">
+            <span class="label">Repository URL</span>
+            <input id="repo-url" type="url" class="input" placeholder="https://github.com/owner/repo.git" required />
+            <span class="hint">Public GitHub repo (or any git URL the sandbox can clone).</span>
+          </label>
+
+          <label class="field">
+            <span class="label">Issue / Bug Report <span class="muted">(optional)</span></span>
+            <textarea id="issue-text" class="input textarea" rows="5" placeholder="Describe the bug or paste the GitHub issue text. e.g. 'test_add fails: expected 4 but got 3 when adding 2+2'"></textarea>
+          </label>
+
+          <label class="field">
+            <span class="label">Reproduction command</span>
+            <input id="command" type="text" class="input mono" value="pytest -q" />
+            <span class="hint">Command to run inside the repo (e.g. <code>pytest -q</code>, <code>npm test</code>).</span>
+          </label>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="run-btn">
+              <span class="btn-icon">▶</span>
+              <span>Run Agent</span>
+            </button>
+            <button type="button" class="btn btn-ghost" id="demo-btn">Load demo scenario</button>
+          </div>
+        </form>
+
+        <div class="divider"></div>
+
+        <div class="panel-section">
+          <div class="section-head">
+            <p class="eyebrow">Run history</p>
+            <span class="muted small" id="runs-count">0 runs</span>
+          </div>
+          <div id="runs-list" class="runs-list">
+            <div class="empty-state small">No runs yet. Start one above.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel panel-right">
+        <div class="panel-header panel-header-row">
+          <div>
+            <p class="eyebrow">Live execution</p>
+            <h2 id="run-title">No run selected</h2>
+            <p class="panel-sub" id="run-subtitle">Start a run to see real-time sandbox provisioning, commands, and output.</p>
+          </div>
+          <div class="run-status-wrap">
+            <span class="status-badge status-idle" id="run-status-badge">idle</span>
+          </div>
+        </div>
+
+        <div class="run-meta" id="run-meta">
+          <div class="meta-item"><span class="meta-label">Run ID</span><span class="meta-value mono" id="meta-run-id">—</span></div>
+          <div class="meta-item"><span class="meta-label">Sandbox</span><span class="meta-value mono" id="meta-sandbox">—</span></div>
+          <div class="meta-item meta-wide"><span class="meta-label">Repo</span><span class="meta-value mono truncate" id="meta-repo">—</span></div>
+        </div>
+
+        <div class="timeline" id="timeline">
+          <div class="timeline-empty">
+            <div class="timeline-empty-icon">⌁</div>
+            <p class="timeline-empty-title">Waiting for a run</p>
+            <p class="timeline-empty-sub">Live agent steps and sandbox output will appear here.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>SandBoxed-CI &middot; Agent Stack 48 Hackathon</span>
+      <span class="muted">Powered by Sandcovery sandboxes + LLM agent loop</span>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
