@@ -232,8 +232,8 @@ class RunManager:
         except Exception as e:
             run.status = RunStatus.FAILED
             run.error = str(e)
-            tb = traceback.format_exc(limit=5)
-            await self._emit(run, f"Run failed: {e}", type="error", level=EventLevel.ERROR, step="error", data={"traceback": tb})
+            tb = traceback.format_exc()
+            await self._emit(run, f"Run failed: {e}\n{tb[-4000:]}", type="error", level=EventLevel.ERROR, step="error", data={"traceback": tb[-8000:]})
         finally:
             if sandbox_id:
                 try:
