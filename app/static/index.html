@@ -46,7 +46,30 @@
           <label class="field">
             <span class="label">Repository URL</span>
             <input id="repo-url" type="url" class="input" placeholder="https://github.com/owner/repo.git" required />
-            <span class="hint">Public GitHub repo (or any git URL the sandbox can clone).</span>
+            <span class="hint" id="repo-hint">Public GitHub repo (or any git URL the sandbox can clone).</span>
+          </label>
+
+          <label class="field">
+            <span class="label">Base branch <span class="muted">(optional)</span></span>
+            <div class="inline-control">
+              <input id="base-branch" type="text" class="input mono" list="branch-options" placeholder="Auto-detect default branch" autocomplete="off" />
+              <datalist id="branch-options"></datalist>
+              <button type="button" class="btn btn-ghost btn-compact" id="refresh-repo-btn">Refresh</button>
+            </div>
+            <span class="hint" id="branch-hint">The fix branch and pull request target this branch. Leave on auto to use the repository default.</span>
+          </label>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="use-existing-issue" />
+            <span>Pick an existing issue</span>
+            <span class="muted small" id="issue-picker-hint">Load open GitHub issues</span>
+          </label>
+
+          <label class="field hidden" id="issue-picker">
+            <span class="label">Open issues</span>
+            <select id="issue-select" class="input">
+              <option value="">Select an issue…</option>
+            </select>
           </label>
 
           <label class="field">
@@ -59,6 +82,15 @@
             <input id="command" type="text" class="input mono" value="python3 -m pytest -q" />
             <span class="hint">Command to run inside the repo (e.g. <code>python3 -m pytest -q</code>, <code>npm test</code>).</span>
           </label>
+
+          <details class="advanced">
+            <summary>API access</summary>
+            <label class="field">
+              <span class="label">API token <span class="muted">(only if enabled on the server)</span></span>
+              <input id="api-token" type="password" class="input" placeholder="Optional" autocomplete="off" />
+              <span class="hint">Sent as <code>X-API-Token</code> and stored only in this browser.</span>
+            </label>
+          </details>
 
           <div class="form-actions">
             <button type="submit" class="btn btn-primary" id="run-btn">
@@ -91,13 +123,20 @@
           </div>
           <div class="run-status-wrap">
             <span class="status-badge status-idle" id="run-status-badge">idle</span>
+            <button type="button" class="btn btn-ghost btn-compact hidden" id="cancel-run-btn">Cancel</button>
           </div>
         </div>
 
         <div class="run-meta" id="run-meta">
           <div class="meta-item"><span class="meta-label">Run ID</span><span class="meta-value mono" id="meta-run-id">—</span></div>
-          <div class="meta-item"><span class="meta-label">Sandbox</span><span class="meta-value mono" id="meta-sandbox">—</span></div>
+          <div class="meta-item"><span class="meta-label">Base branch</span><span class="meta-value mono truncate" id="meta-branch">—</span></div>
+          <div class="meta-item"><span class="meta-label">Sandbox</span><span class="meta-value mono truncate" id="meta-sandbox">—</span></div>
           <div class="meta-item meta-wide"><span class="meta-label">Repo</span><span class="meta-value mono truncate" id="meta-repo">—</span></div>
+        </div>
+
+        <div class="run-links hidden" id="run-links">
+          <span class="run-link hidden" id="run-branch-wrap">Fix branch <strong class="mono" id="meta-fix-branch">—</strong></span>
+          <a class="run-link hidden" id="run-pr-link" target="_blank" rel="noreferrer noopener">Pull request ↗</a>
         </div>
 
         <div class="timeline" id="timeline">

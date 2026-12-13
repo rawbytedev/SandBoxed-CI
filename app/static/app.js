@@ -12,17 +12,44 @@
   const runTitle = $('run-title');
   const runSubtitle = $('run-subtitle');
   const runStatusBadge = $('run-status-badge');
+  const cancelRunBtn = $('cancel-run-btn');
   const metaRunId = $('meta-run-id');
+  const metaBranch = $('meta-branch');
   const metaSandbox = $('meta-sandbox');
   const metaRepo = $('meta-repo');
+  const runLinks = $('run-links');
+  const runBranchWrap = $('run-branch-wrap');
+  const metaFixBranch = $('meta-fix-branch');
+  const runPrLink = $('run-pr-link');
+  const repoUrlInput = $('repo-url');
+  const repoHint = $('repo-hint');
+  const baseBranchInput = $('base-branch');
+  const branchOptions = $('branch-options');
+  const branchHint = $('branch-hint');
+  const refreshRepoBtn = $('refresh-repo-btn');
+  const useExistingIssue = $('use-existing-issue');
+  const issuePicker = $('issue-picker');
+  const issueSelect = $('issue-select');
+  const issuePickerHint = $('issue-picker-hint');
+  const issueText = $('issue-text');
+  const apiTokenInput = $('api-token');
+
+  const TOKEN_KEY = 'sbci_api_token';
+  const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
 
   let activeRunId = null;
   let eventSource = null;
   let knownRuns = [];
+  let repoInfo = null;
+  let repoInfoUrl = '';
+  let repoLoadToken = 0;
+  let issueCache = new Map();
+  let repoDebounce = null;
   // Events are replayed by SSE after the snapshot is rendered; track IDs so
   // each event is shown exactly once.
   const renderedEventIds = new Set();
 
+  // ---------------------------------------------------------------- utilities
   function escapeHtml(str) {
     return String(str ?? '')
       .replace(/&/g, '&amp;')
@@ -42,10 +69,30 @@
     }
   }
 
+  function storedToken() {
+    return (localStorage.getItem(TOKEN_KEY) || '').trim();
+  }
+
+  function apiHeaders(extra) {
+    const headers = { ...(extra || {}) };
+    const token = storedToken();
+    if (token) headers['X-API-Token'] = token;
+    return headers;
+  }
+
+  async function apiFetch(url, options = {}) {
+    const res = await fetch(url, { ...options, headers: apiHeaders(options.headers) });
+    if (res.status === 401) {
+      throw new Error('Unauthorized — set the API token under "API access".');
+    }
+    return res;
+  }
+
   function setStatusBadge(status) {
     const s = (status || 'idle').toLowerCase();
     runStatusBadge.textContent = s;
     runStatusBadge.className = `status-badge status-${s}`;
+    cancelRunBtn.classList.toggle('hidden', !(s === 'queued' || s === 'running'));
   }
 
   function setProviderPill(state, text) {
@@ -53,9 +100,78 @@
     providerPill.querySelector('.pill-text').textContent = text;
   }
 
+  // --------------------------------------------------------------- repo info
+  function resetRepoInfo() {
+    repoInfo = null;
+    repoInfoUrl = '';
+    issueCache = new Map();
+    branchOptions.innerHTML = '';
+    issueSelect.innerHTML = '<option value="">Select an issue…</option>';
+    issuePickerHint.textContent = 'Load open GitHub issues';
+    repoHint.textContent = 'Public GitHub repo (or any git URL the sandbox can clone).';
+    branchHint.textContent = 'The fix branch and pull request target this branch. Leave on auto to use the repository default.';
+  }
+
+  function applyRepoInfo(info) {
+    const defaultBranch = info.default_branch || '';
+    const names = (info.branches || []).map((b) => b && b.name).filter(Boolean);
+    if (defaultBranch && !names.includes(defaultBranch)) names.unshift(defaultBranch);
+    branchOptions.innerHTML = names
+      .map((name) => `<option value="${escapeHtml(name)}"></option>`)
+      .join('');
+
+    const provider = info.provider === 'github' ? 'GitHub' : 'Git';
+    repoHint.textContent = defaultBranch
+      ? `${provider} repository · default branch: ${defaultBranch}`
+      : `${provider} repository`;
+    branchHint.textContent = defaultBranch
+      ? `Leave empty for the repository default (${defaultBranch}). Pick another branch to fix it instead.`
+      : 'Leave empty to use the repository default, or type a branch name.';
+
+    const issues = info.issues || [];
+    issueCache = new Map(issues.map((issue) => [String(issue.number), issue]));
+    issueSelect.innerHTML = '<option value="">Select an issue…</option>' +
+      issues.map((issue) => `<option value="${issue.number}">#${issue.number} ${escapeHtml(issue.title)}</option>`).join('');
+    issuePickerHint.textContent = issues.length
+      ? `${issues.length} open issue${issues.length === 1 ? '' : 's'} loaded`
+      : (info.provider === 'github' ? 'No open issues found' : 'Issues are only available for GitHub repos');
+
+    if (info.warnings && info.warnings.length) {
+      repoHint.textContent += ` · ${info.warnings[0]}`;
+    }
+  }
+
+  async function loadRepoInfo({ force = false } = {}) {
+    const url = repoUrlInput.value.trim();
+    if (!url) {
+      resetRepoInfo();
+      return;
+    }
+    if (!force && repoInfo && repoInfoUrl === url) {
+      applyRepoInfo(repoInfo);
+      return;
+    }
+    const token = ++repoLoadToken;
+    repoHint.textContent = 'Loading branches and issues…';
+    try {
+      const res = await apiFetch(`/api/repos/info?repo_url=${encodeURIComponent(url)}`);
+      const data = await res.json();
+      if (token !== repoLoadToken) return;
+      if (!res.ok) throw new Error(data.detail || 'Could not load repository info');
+      repoInfo = data;
+      repoInfoUrl = url;
+      applyRepoInfo(data);
+    } catch (e) {
+      if (token !== repoLoadToken) return;
+      repoHint.textContent = `Could not load repo info: ${e.message}`;
+      branchHint.textContent = 'You can still type a branch name, or leave it empty for the default.';
+    }
+  }
+
+  // ------------------------------------------------------------------ config
   async function loadConfig() {
     try {
-      const res = await fetch('/api/config');
+      const res = await apiFetch('/api/config');
       const cfg = await res.json();
       const model = cfg.model ? ` · ${cfg.model}` : '';
       if (cfg.demo_mode) {
@@ -68,13 +184,17 @@
       if (!cfg.llm_configured) {
         setProviderPill('warn', 'No LLM API key configured');
       }
+      if (cfg.auth_required) {
+        apiTokenInput.placeholder = 'Required by this server';
+      }
       return cfg;
     } catch (e) {
-      setProviderPill('err', 'Backend not reachable');
+      setProviderPill('err', e.message || 'Backend not reachable');
       return null;
     }
   }
 
+  // ------------------------------------------------------------------- runs
   function renderRuns() {
     runsCount.textContent = `${knownRuns.length} run${knownRuns.length === 1 ? '' : 's'}`;
     if (!knownRuns.length) {
@@ -84,6 +204,7 @@
     runsList.innerHTML = knownRuns.slice().reverse().map((r) => {
       const active = r.id === activeRunId ? 'active' : '';
       const repo = r.repo_url || '—';
+      const branch = r.base_branch ? `@${r.base_branch}` : '';
       const cmd = r.command || '';
       return `
         <div class="run-item ${active}" data-run-id="${escapeHtml(r.id)}">
@@ -92,7 +213,7 @@
             <span class="status-dot ${escapeHtml(r.status || 'queued')}">${escapeHtml(r.status || 'queued')}</span>
           </div>
           <div class="run-item-repo" title="${escapeHtml(repo)}">${escapeHtml(repo)}</div>
-          <div class="run-item-meta mono" title="${escapeHtml(cmd)}">$ ${escapeHtml(cmd)}</div>
+          <div class="run-item-meta mono" title="${escapeHtml(cmd)}">${escapeHtml(branch)} $ ${escapeHtml(cmd)}</div>
         </div>
       `;
     }).join('');
@@ -107,13 +228,15 @@
 
   async function refreshRuns() {
     try {
-      const res = await fetch('/api/runs');
+      const res = await apiFetch('/api/runs');
       const data = await res.json();
       knownRuns = data.runs || [];
       renderRuns();
-      // If active run exists, update its status badge from list.
-      const active = knownRuns.find(r => r.id === activeRunId);
-      if (active) setStatusBadge(active.status);
+      const active = knownRuns.find((r) => r.id === activeRunId);
+      if (active) {
+        setStatusBadge(active.status);
+        if (active.base_branch) metaBranch.textContent = active.base_branch;
+      }
     } catch (e) {
       // ignore transient errors
     }
@@ -142,7 +265,6 @@
       renderedEventIds.add(evt.id);
     }
     ensureTimelineReady();
-    // Skip noisy keepalive/connect duplicates if desired; keep connect.
     const level = (evt.level || 'info').toLowerCase();
     const type = (evt.type || 'log').toLowerCase();
     const step = evt.step || type || 'event';
@@ -170,6 +292,16 @@
     }
   }
 
+  function renderRunLinks(run) {
+    const fixBranch = (run.result && (run.result.fix_branch || run.result.published_branch)) || '';
+    const prUrl = run.pr_url || (run.result && run.result.pr_url) || '';
+    runBranchWrap.classList.toggle('hidden', !fixBranch);
+    metaFixBranch.textContent = fixBranch || '—';
+    runPrLink.classList.toggle('hidden', !prUrl);
+    if (prUrl) runPrLink.href = prUrl;
+    runLinks.classList.toggle('hidden', !(fixBranch || prUrl));
+  }
+
   async function selectRun(runId) {
     activeRunId = runId;
     renderRuns();
@@ -178,17 +310,19 @@
 
     // Load snapshot first (includes history).
     try {
-      const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}`);
       if (!res.ok) throw new Error('Run not found');
       const run = await res.json();
       runTitle.textContent = `Run ${run.id}`;
-      const issueText = (run.issue_text || '').trim();
-      runSubtitle.textContent = issueText || 'Reproduce and diagnose the reported issue in an isolated sandbox.';
-      runSubtitle.classList.toggle('issue-text', Boolean(issueText));
+      const issue = (run.issue_text || '').trim();
+      runSubtitle.textContent = issue || 'Reproduce and diagnose the reported issue in an isolated sandbox.';
+      runSubtitle.classList.toggle('issue-text', Boolean(issue));
       metaRunId.textContent = run.id;
+      metaBranch.textContent = run.base_branch || 'detecting…';
       metaSandbox.textContent = run.sandbox_id || 'provisioning...';
       metaRepo.textContent = run.repo_url || '—';
       setStatusBadge(run.status);
+      renderRunLinks(run);
 
       const events = run.events || [];
       if (events.length === 0) {
@@ -199,25 +333,37 @@
       }
 
       // If terminal, no need to open SSE.
-      if (run.status === 'succeeded' || run.status === 'failed') {
-        return;
-      }
+      if (TERMINAL.has(run.status)) return;
     } catch (e) {
       appendEvent({ level: 'error', step: 'error', message: `Failed to load run: ${e.message}`, ts: new Date().toISOString() });
       return;
     }
 
     // Subscribe for live updates.
-    const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+    const sseToken = storedToken();
+    const eventsUrl = `/api/runs/${encodeURIComponent(runId)}/events${sseToken ? `?token=${encodeURIComponent(sseToken)}` : ''}`;
+    const source = new EventSource(eventsUrl);
     eventSource = source;
     source.onmessage = (e) => {
       if (eventSource !== source) return; // superseded by a newer run selection
       try {
         const evt = JSON.parse(e.data);
         appendEvent(evt);
-        // Update meta/status opportunistically.
         if (evt.data && evt.data.sandbox_id) {
           metaSandbox.textContent = evt.data.sandbox_id;
+        }
+        if (evt.data && evt.data.base_branch) {
+          metaBranch.textContent = evt.data.base_branch;
+        }
+        if (evt.data && evt.data.branch) {
+          metaFixBranch.textContent = evt.data.branch;
+          runBranchWrap.classList.remove('hidden');
+          runLinks.classList.remove('hidden');
+        }
+        if (evt.data && evt.data.pr_url) {
+          runPrLink.href = evt.data.pr_url;
+          runPrLink.classList.remove('hidden');
+          runLinks.classList.remove('hidden');
         }
         if (evt.type === 'done') {
           refreshRuns();
@@ -235,26 +381,21 @@
     };
     source.onerror = async () => {
       if (eventSource !== source) return;
-      // Transient errors reconnect automatically; refresh status while waiting.
       await refreshRuns();
       if (eventSource !== source) return;
-      // If the run already finished (e.g. the terminal event was missed),
-      // stop the reconnect loop.
       const active = knownRuns.find((r) => r.id === activeRunId);
-      if (active && (active.status === 'succeeded' || active.status === 'failed')) {
-        closeEventSource();
-      }
+      if (active && TERMINAL.has(active.status)) closeEventSource();
     };
   }
 
-  async function createRun(repoUrl, issueText, command) {
+  async function createRun(payload) {
     runBtn.disabled = true;
     runBtn.innerHTML = '<span class="btn-icon">…</span><span>Starting...</span>';
     try {
-      const res = await fetch('/api/runs', {
+      const res = await apiFetch('/api/runs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repo_url: repoUrl, issue_text: issueText, command }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed to start run');
@@ -268,27 +409,95 @@
     }
   }
 
-  runForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const repoUrl = $('repo-url').value.trim();
-    const issueText = $('issue-text').value.trim();
-    const command = $('command').value.trim() || 'python3 -m pytest -q';
-    if (!repoUrl) return;
-    await createRun(repoUrl, issueText, command);
+  // ----------------------------------------------------------------- events
+  repoUrlInput.addEventListener('input', () => {
+    const url = repoUrlInput.value.trim();
+    if (url !== repoInfoUrl) {
+      repoInfo = null;
+      repoInfoUrl = url;
+      issueCache = new Map();
+      baseBranchInput.value = '';
+      issueSelect.innerHTML = '<option value="">Select an issue…</option>';
+      repoHint.textContent = 'Public GitHub repo (or any git URL the sandbox can clone).';
+      branchHint.textContent = 'The fix branch and pull request target this branch. Leave on auto to use the repository default.';
+    }
+    clearTimeout(repoDebounce);
+    repoDebounce = setTimeout(() => loadRepoInfo(), 650);
+  });
+  repoUrlInput.addEventListener('change', () => loadRepoInfo());
+  refreshRepoBtn.addEventListener('click', () => loadRepoInfo({ force: true }));
+
+  useExistingIssue.addEventListener('change', async () => {
+    issuePicker.classList.toggle('hidden', !useExistingIssue.checked);
+    if (useExistingIssue.checked) {
+      await loadRepoInfo();
+      issuePickerHint.textContent = issueCache.size
+        ? `${issueCache.size} open issue${issueCache.size === 1 ? '' : 's'} loaded`
+        : 'No open issues found; write a report below instead';
+    }
   });
 
-  demoBtn.addEventListener('click', () => {
-    $('repo-url').value = 'https://github.com/octocat/Hello-World.git';
-    $('issue-text').value = 'Demo scenario: clone the repository in a sandbox, run a quick command, and show live logs. (Replace with a repo that has a failing test for a full reproduction demo.)';
+  issueSelect.addEventListener('change', () => {
+    const issue = issueCache.get(issueSelect.value);
+    if (!issue) return;
+    issueText.value = [
+      `Issue #${issue.number}: ${issue.title}`,
+      issue.body || '',
+      issue.url,
+    ].filter(Boolean).join('\n\n');
+  });
+
+  runForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const repoUrl = repoUrlInput.value.trim();
+    if (!repoUrl) return;
+    const selectedIssue = useExistingIssue.checked ? issueCache.get(issueSelect.value) : null;
+    await createRun({
+      repo_url: repoUrl,
+      issue_text: issueText.value.trim(),
+      command: $('command').value.trim() || 'python3 -m pytest -q',
+      base_branch: baseBranchInput.value.trim(),
+      issue_number: selectedIssue ? selectedIssue.number : null,
+      issue_url: selectedIssue ? selectedIssue.url : null,
+      issue_title: selectedIssue ? selectedIssue.title : '',
+    });
+  });
+
+  cancelRunBtn.addEventListener('click', async () => {
+    if (!activeRunId) return;
+    cancelRunBtn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(activeRunId)}/cancel`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Cancel failed');
+      await refreshRuns();
+    } catch (e) {
+      alert(`Could not cancel: ${e.message}`);
+    } finally {
+      cancelRunBtn.disabled = false;
+    }
+  });
+
+  demoBtn.addEventListener('click', async () => {
+    repoUrlInput.value = 'https://github.com/octocat/Hello-World.git';
+    issueText.value = 'Demo scenario: clone the repository in a sandbox, run a quick command, and show live logs. (Replace with a repo that has a failing test for a full reproduction demo.)';
     $('command').value = "python3 -c \"print('hello from sandbox')\" && ls -la | head";
-    $('repo-url').focus();
+    baseBranchInput.value = '';
+    useExistingIssue.checked = false;
+    issuePicker.classList.add('hidden');
+    repoUrlInput.focus();
+    await loadRepoInfo({ force: true });
+  });
+
+  apiTokenInput.addEventListener('input', () => {
+    localStorage.setItem(TOKEN_KEY, apiTokenInput.value.trim());
   });
 
   testSandboxBtn.addEventListener('click', async () => {
     testSandboxBtn.disabled = true;
     testSandboxBtn.textContent = 'Testing...';
     try {
-      const res = await fetch('/api/sandbox/test', {
+      const res = await apiFetch('/api/sandbox/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: "echo SANDBOX_OK && uname -a && python3 --version && (git --version || echo 'git missing')" }),
@@ -309,8 +518,8 @@
   });
 
   // Init
+  apiTokenInput.value = storedToken();
   loadConfig();
   refreshRuns();
-  // Poll run list periodically for status updates.
   setInterval(refreshRuns, 4000);
 })();

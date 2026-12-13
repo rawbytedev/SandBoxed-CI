@@ -1,0 +1,23 @@
+[Unit]
+Description=SandBoxed-CI autonomous CI debugging agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust these three paths/user for your host.
+User=sandboxed-ci
+Group=sandboxed-ci
+WorkingDirectory=/opt/sandboxed-ci
+ExecStart=/opt/sandboxed-ci/run.sh
+# Secrets live in .env inside WorkingDirectory. You can also set them here.
+# EnvironmentFile=/opt/sandboxed-ci/.env
+Restart=on-failure
+RestartSec=5
+# Keep the service contained and give it a predictable umask.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

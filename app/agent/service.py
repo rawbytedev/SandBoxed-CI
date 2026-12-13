@@ -7,15 +7,37 @@ import re
 import traceback
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
-from app.agent.events import EventBus, EventLevel, RunEvent, RunStatus
+from app.agent.events import (
+    TERMINAL_STATUSES,
+    EventBus,
+    EventLevel,
+    RunEvent,
+    RunStatus,
+)
 from app.agent.llm import LLMClient, LLMError
+from app.agent.store import RunStore
 from app.config import settings
+from app.github_api import (
+    build_fix_branch,
+    comment_on_issue,
+    extract_issue_number,
+    get_default_branch,
+    open_pull_request,
+    parse_github_repo,
+)
 from app.sandbox.base import SandboxProvider
 from app.sandbox.factory import get_sandbox_provider
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_COMMAND = "python3 -m pytest -q"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass
@@ -24,51 +46,192 @@ class RunState:
     status: RunStatus
     repo_url: str
     issue_text: str
-    command: str = "python3 -m pytest -q"
+    issue_title: str = ""
+    issue_number: int | None = None
+    issue_url: str | None = None
+    base_branch: str = ""
+    command: str = DEFAULT_COMMAND
     sandbox_id: str | None = None
     pr_url: str | None = None
     error: str | None = None
     result: dict[str, Any] = field(default_factory=dict)
     bus: EventBus = field(default_factory=EventBus)
+    created_at: str = field(default_factory=_now)
+    updated_at: str = field(default_factory=_now)
+    cancel_requested: bool = False
 
 
 class RunManager:
     """Owns runs and executes them in background tasks."""
 
-    def __init__(self, *, max_runs: int = 100) -> None:
+    def __init__(
+        self,
+        *,
+        max_runs: int = 100,
+        store: RunStore | None = None,
+        run_timeout_seconds: int | None = None,
+    ) -> None:
         self.runs: dict[str, RunState] = {}
         self.max_runs = max_runs
+        self.store = store
+        self.run_timeout_seconds = (
+            settings.run_timeout_seconds if run_timeout_seconds is None else run_timeout_seconds
+        )
         # Keep strong references to background tasks so they are not garbage
         # collected mid-run and so failures are observable.
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._run_tasks: dict[str, asyncio.Task[Any]] = {}
+        if self.store is not None:
+            self._restore()
 
+    # ------------------------------------------------------------------ state
     def get(self, run_id: str) -> RunState | None:
         return self.runs.get(run_id)
 
     def list(self) -> list[RunState]:
         return list(self.runs.values())
 
-    async def start_run(self, *, repo_url: str, issue_text: str, command: str = "python3 -m pytest -q") -> RunState:
+    def _payload(self, run: RunState) -> dict[str, Any]:
+        return {
+            "id": run.id,
+            "status": run.status.value,
+            "repo_url": run.repo_url,
+            "issue_text": run.issue_text,
+            "issue_title": run.issue_title,
+            "issue_number": run.issue_number,
+            "issue_url": run.issue_url,
+            "base_branch": run.base_branch,
+            "command": run.command,
+            "sandbox_id": run.sandbox_id,
+            "pr_url": run.pr_url,
+            "error": run.error,
+            "result": run.result,
+            "created_at": run.created_at,
+            "updated_at": run.updated_at,
+        }
+
+    def _save_run(self, run: RunState) -> None:
+        run.updated_at = _now()
+        if self.store is not None:
+            self.store.save_run(self._payload(run))
+
+    def _restore(self) -> None:
+        """Load persisted runs, marking interrupted ones as failed."""
+        assert self.store is not None
+        for payload in self.store.load_runs(limit=self.max_runs):
+            try:
+                run = self._restore_run(payload)
+            except Exception:
+                logger.exception("Skipping unreadable persisted run")
+                continue
+            self.runs[run.id] = run
+
+        for run in self.runs.values():
+            if run.status not in (RunStatus.QUEUED, RunStatus.RUNNING):
+                continue
+            run.status = RunStatus.FAILED
+            run.error = "Run interrupted by a server restart. Start a new run."
+            event = RunEvent(
+                type="error",
+                message=run.error,
+                level=EventLevel.ERROR.value,
+                step="error",
+                data={"status": run.status.value},
+            )
+            run.bus.history.append(event)
+            if self.store is not None:
+                self.store.save_event(run.id, event.to_dict())
+            self._save_run(run)
+
+    def _restore_run(self, payload: dict[str, Any]) -> RunState:
+        assert self.store is not None
+        bus = EventBus()
+        for raw in self.store.load_events(payload["id"]):
+            bus.history.append(
+                RunEvent(
+                    type=raw.get("type", "log"),
+                    message=raw.get("message", ""),
+                    id=raw.get("id") or uuid.uuid4().hex,
+                    ts=raw.get("ts") or _now(),
+                    level=raw.get("level", EventLevel.INFO.value),
+                    step=raw.get("step"),
+                    data=raw.get("data") or {},
+                )
+            )
+        try:
+            status = RunStatus(payload.get("status", "failed"))
+        except ValueError:
+            status = RunStatus.FAILED
+        return RunState(
+            id=payload["id"],
+            status=status,
+            repo_url=payload.get("repo_url", ""),
+            issue_text=payload.get("issue_text", ""),
+            issue_title=payload.get("issue_title", ""),
+            issue_number=payload.get("issue_number"),
+            issue_url=payload.get("issue_url"),
+            base_branch=payload.get("base_branch", ""),
+            command=payload.get("command", DEFAULT_COMMAND),
+            sandbox_id=payload.get("sandbox_id"),
+            pr_url=payload.get("pr_url"),
+            error=payload.get("error"),
+            result=payload.get("result") or {},
+            bus=bus,
+            created_at=payload.get("created_at") or _now(),
+            updated_at=payload.get("updated_at") or _now(),
+        )
+
+    # ------------------------------------------------------------------ runs
+    async def start_run(
+        self,
+        *,
+        repo_url: str,
+        issue_text: str,
+        command: str = DEFAULT_COMMAND,
+        base_branch: str = "",
+        issue_number: int | None = None,
+        issue_url: str | None = None,
+        issue_title: str = "",
+    ) -> RunState:
         self._prune_runs()
+        if issue_number is None:
+            issue_number = extract_issue_number(issue_text, repo_url)
         run = RunState(
             id=f"run_{uuid.uuid4().hex[:10]}",
             status=RunStatus.QUEUED,
             repo_url=repo_url,
             issue_text=issue_text,
+            issue_title=issue_title,
+            issue_number=issue_number,
+            issue_url=issue_url,
+            base_branch=(base_branch or "").strip(),
             command=command,
         )
         self.runs[run.id] = run
-        task = asyncio.create_task(self._execute(run))
+        self._save_run(run)
+        task = asyncio.create_task(self._run_wrapper(run))
+        self._run_tasks[run.id] = task
         self._tasks.add(task)
         task.add_done_callback(self._on_task_done)
         return run
+
+    def cancel(self, run_id: str) -> bool:
+        """Request cancellation of a queued/running run."""
+        run = self.runs.get(run_id)
+        if run is None or run.status in TERMINAL_STATUSES:
+            return False
+        run.cancel_requested = True
+        task = self._run_tasks.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
+        return True
 
     def _on_task_done(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)
         if task.cancelled():
             return
         exc = task.exception()
-        if exc is not None:  # pragma: no cover - _execute already records failures
+        if exc is not None:  # pragma: no cover - _run_wrapper records failures
             logger.exception("Run task crashed", exc_info=exc)
 
     def _prune_runs(self) -> None:
@@ -78,11 +241,72 @@ class RunManager:
         finished = [
             run_id
             for run_id, run in self.runs.items()
-            if run.status in (RunStatus.SUCCEEDED, RunStatus.FAILED)
+            if run.status in TERMINAL_STATUSES
         ]
         for run_id in finished[: max(0, len(self.runs) - self.max_runs + 1)]:
             self.runs.pop(run_id, None)
 
+    async def _run_wrapper(self, run: RunState) -> None:
+        """Run a pipeline with an overall timeout and cleanup guarantees."""
+        timeout = self.run_timeout_seconds if self.run_timeout_seconds > 0 else None
+        try:
+            await asyncio.wait_for(self._execute(run), timeout=timeout)
+        except asyncio.TimeoutError:
+            await self._finalize(
+                run,
+                RunStatus.FAILED,
+                f"Run timed out after {self.run_timeout_seconds}s.",
+            )
+        except asyncio.CancelledError:
+            await self._finalize(run, RunStatus.CANCELLED, "Run cancelled by user.")
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.exception("Unexpected run failure")
+            await self._finalize(run, RunStatus.FAILED, self._redact(str(exc)))
+        finally:
+            await self._cleanup_sandbox(run)
+            await self._emit(run, "Event stream closed.", type="stream_end", step="done")
+            self._save_run(run)
+            self._run_tasks.pop(run.id, None)
+
+    async def _finalize(self, run: RunState, status: RunStatus, error: str) -> None:
+        if run.status in TERMINAL_STATUSES:
+            return
+        run.status = status
+        run.error = error
+        if status is RunStatus.CANCELLED:
+            message = error
+            level = EventLevel.ERROR
+        else:
+            message = f"Run failed: {error}"
+            level = EventLevel.ERROR
+        await self._emit(
+            run,
+            message,
+            type="done",
+            level=level,
+            step="done",
+            data={"status": status.value},
+        )
+        self._save_run(run)
+
+    async def _cleanup_sandbox(self, run: RunState) -> None:
+        if not run.sandbox_id or run.result.get("sandbox_destroyed"):
+            return
+        try:
+            provider = get_sandbox_provider()
+            await self._emit(run, f"Cleaning up sandbox {run.sandbox_id}...", step="cleanup")
+            await asyncio.wait_for(provider.destroy(run.sandbox_id), timeout=90)
+            run.result["sandbox_destroyed"] = True
+            await self._emit(run, "Sandbox destroyed.", level=EventLevel.SUCCESS, step="cleanup")
+        except Exception as exc:
+            await self._emit(
+                run,
+                f"Sandbox cleanup warning: {self._redact(str(exc))}",
+                level=EventLevel.ERROR,
+                step="cleanup",
+            )
+
+    # --------------------------------------------------------------- emitting
     async def _emit(
         self,
         run: RunState,
@@ -93,13 +317,25 @@ class RunManager:
         step: str | None = None,
         data: dict[str, Any] | None = None,
     ) -> None:
-        await run.bus.publish(
-            RunEvent(type=type, message=message, level=level.value, step=step, data=data or {})
+        event = RunEvent(
+            type=type,
+            message=message,
+            level=level.value,
+            step=step,
+            data=data or {},
         )
+        await run.bus.publish(event)
+        if self.store is not None:
+            self.store.save_event(run.id, event.to_dict())
 
     def _redact(self, text: str) -> str:
         redacted = text
-        for secret in [settings.github_token, settings.api_key, settings.sandcovery_api_key]:
+        for secret in [
+            settings.github_token,
+            settings.api_key,
+            settings.sandcovery_api_key,
+            settings.api_token,
+        ]:
             if secret:
                 redacted = redacted.replace(secret, "[REDACTED]")
         return redacted
@@ -116,9 +352,13 @@ class RunManager:
         check: bool = True,
         display_command: str | None = None,
     ) -> tuple[str, int]:
+        if run.cancel_requested:
+            raise asyncio.CancelledError()
         shown = display_command or command
         await self._emit(run, f"$ {self._redact(shown)}", type="command", level=EventLevel.COMMAND, step=step, data={"command": self._redact(shown)})
         res = await provider.exec(sandbox_id, command, timeout_seconds=timeout)
+        if run.cancel_requested:
+            raise asyncio.CancelledError()
         output = res.output or "(no output)"
         level = EventLevel.OUTPUT if res.ok else EventLevel.ERROR
         preview = output if len(output) <= 6000 else output[:6000] + "\n... (truncated)"
@@ -136,9 +376,10 @@ class RunManager:
         # Always hand back redacted output: git/API errors can echo credentials.
         return self._redact(output), res.exit_code
 
+    # --------------------------------------------------------------- pipeline
     async def _execute(self, run: RunState) -> None:
         run.status = RunStatus.RUNNING
-        sandbox_id: str | None = None
+        self._save_run(run)
         provider: SandboxProvider | None = None
         repo_dir = "/tmp/sbci_repo"
         try:
@@ -147,8 +388,8 @@ class RunManager:
             # inside the try so the run is marked failed instead of hanging.
             provider = get_sandbox_provider()
             sandbox = await provider.create()
-            sandbox_id = sandbox.id
-            run.sandbox_id = sandbox_id
+            run.sandbox_id = sandbox.id
+            self._save_run(run)
             await self._emit(
                 run,
                 f"Sandbox ready: {sandbox.id} (provider={sandbox.provider}, status={sandbox.status})",
@@ -167,19 +408,62 @@ class RunManager:
                 "fi; "
                 "git --version && python3 --version"
             )
-            await self._run_cmd(run, provider, sandbox_id, setup_cmd, step="setup", timeout=180)
+            await self._run_cmd(run, provider, sandbox.id, setup_cmd, step="setup", timeout=180)
 
-            await self._emit(run, "Cloning repository...", step="clone")
+            # Resolve the base branch before cloning. A blank base means the
+            # repository's default branch, but we record its real name.
+            if not run.base_branch:
+                try:
+                    detected = await get_default_branch(run.repo_url, settings.github_token or None)
+                    if detected:
+                        run.base_branch = detected
+                        self._save_run(run)
+                except Exception as exc:
+                    await self._emit(
+                        run,
+                        f"Could not detect default branch ({self._redact(str(exc))}); letting git decide.",
+                        level=EventLevel.INFO,
+                        step="clone",
+                    )
+
+            await self._emit(
+                run,
+                f"Cloning repository (base branch: {run.base_branch or 'repository default'})...",
+                step="clone",
+            )
             clone_url = run.repo_url
             display_clone: str | None = None
+            branch_arg = f"--branch {sh_quote(run.base_branch)} " if run.base_branch else ""
             # If a GitHub token is configured, use it for private/repo-scoped access (redact in logs).
             if settings.github_token and clone_url.startswith("https://github.com/"):
                 auth_url = clone_url.replace("https://github.com/", f"https://x-access-token:{settings.github_token}@github.com/", 1)
-                clone_cmd = f"rm -rf {repo_dir} && git clone --depth 1 {sh_quote(auth_url)} {repo_dir} && echo CLONED"
-                display_clone = f"rm -rf {repo_dir} && git clone --depth 1 {sh_quote(clone_url)} {repo_dir} && echo CLONED"
+                clone_cmd = f"rm -rf {repo_dir} && git clone --depth 1 {branch_arg}{sh_quote(auth_url)} {repo_dir} && echo CLONED"
+                display_clone = f"rm -rf {repo_dir} && git clone --depth 1 {branch_arg}{sh_quote(clone_url)} {repo_dir} && echo CLONED"
             else:
-                clone_cmd = f"rm -rf {repo_dir} && git clone --depth 1 {sh_quote(clone_url)} {repo_dir} && echo CLONED"
-            await self._run_cmd(run, provider, sandbox_id, clone_cmd, step="clone", timeout=180, display_command=display_clone)
+                clone_cmd = f"rm -rf {repo_dir} && git clone --depth 1 {branch_arg}{sh_quote(clone_url)} {repo_dir} && echo CLONED"
+            await self._run_cmd(run, provider, sandbox.id, clone_cmd, step="clone", timeout=180, display_command=display_clone)
+
+            # Record the actual checked-out branch, even when git picked it.
+            out, _ = await self._run_cmd(
+                run,
+                provider,
+                sandbox.id,
+                f"cd {repo_dir} && git rev-parse --abbrev-ref HEAD",
+                step="clone",
+                timeout=60,
+                check=False,
+            )
+            resolved = _branch_from_output(out)
+            if resolved:
+                run.base_branch = resolved
+            self._save_run(run)
+            await self._emit(
+                run,
+                f"Working on base branch: {run.base_branch or '(unknown)'}",
+                level=EventLevel.SUCCESS,
+                step="clone",
+                data={"base_branch": run.base_branch},
+            )
 
             # 2) Install deps (best-effort heuristic) then run tests.
             await self._emit(run, "Detecting project and installing dependencies...", step="deps")
@@ -193,13 +477,13 @@ class RunManager:
                 "else echo 'No dependency manifest detected; skipping.'; fi"
             )
             try:
-                await self._run_cmd(run, provider, sandbox_id, deps_cmd, step="deps", timeout=300)
+                await self._run_cmd(run, provider, sandbox.id, deps_cmd, step="deps", timeout=300)
             except Exception as e:
                 await self._emit(run, f"Dependency install warning: {e}", type="warning", level=EventLevel.ERROR, step="deps")
 
             await self._emit(run, "Running reproduction/test command...", step="reproduce")
             test_cmd = f"cd {repo_dir} && {run.command}"
-            repro_output, repro_exit = await self._run_cmd(run, provider, sandbox_id, test_cmd, step="reproduce", timeout=300, check=False)
+            repro_output, repro_exit = await self._run_cmd(run, provider, sandbox.id, test_cmd, step="reproduce", timeout=300, check=False)
             if repro_exit != 0 and ("pytest: command not found" in (repro_output or "") or "No module named pytest" in (repro_output or "")):
                 await self._emit(run, "pytest missing for reproduction; bootstrapping pip/pytest and retrying once...", step="reproduce", level=EventLevel.INFO)
                 bootstrap = (
@@ -210,14 +494,15 @@ class RunManager:
                     " (sudo yum install -y python3-pip >/tmp/sbci_yumpip.log 2>&1 && python3 -m pip install pytest -q >/tmp/sbci_pip.log 2>&1)); "
                     "python3 -m pytest --version"
                 )
-                await self._run_cmd(run, provider, sandbox_id, bootstrap, step="deps", timeout=300, check=False)
-                repro_output, repro_exit = await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && python3 -m pytest -q", step="reproduce", timeout=300, check=False)
+                await self._run_cmd(run, provider, sandbox.id, bootstrap, step="deps", timeout=300, check=False)
+                repro_output, repro_exit = await self._run_cmd(run, provider, sandbox.id, f"cd {repo_dir} && python3 -m pytest -q", step="reproduce", timeout=300, check=False)
             reproduction_failed = repro_exit != 0
             run.result["reproduction"] = {
                 "status": "failed" if reproduction_failed else "passed",
                 "exit_code": repro_exit,
                 "output": repro_output[-4000:],
             }
+            self._save_run(run)
             if not reproduction_failed:
                 await self._emit(run, "Tests passed (no failing reproduction detected).", level=EventLevel.SUCCESS, step="reproduce")
                 run.status = RunStatus.SUCCEEDED
@@ -225,62 +510,168 @@ class RunManager:
                 return
 
             await self._emit(run, "Failure reproduced. Collecting context for LLM analysis...", level=EventLevel.INFO, step="analyze")
-            context = await self._collect_context(run, provider, sandbox_id, repo_dir)
+            context = await self._collect_context(run, provider, sandbox.id, repo_dir)
 
             fix_result = await self._llm_fix_loop(
                 run=run,
                 provider=provider,
-                sandbox_id=sandbox_id,
+                sandbox_id=sandbox.id,
                 repo_dir=repo_dir,
                 reproduction_output=repro_output,
                 context=context,
             )
             run.result["fix"] = fix_result
+            self._save_run(run)
 
             if fix_result.get("status") == "fixed":
-                # Optional: publish branch (no PR auto-created; token scope may be limited)
-                try:
-                    if settings.github_token and run.repo_url.startswith("https://github.com/"):
-                        await self._emit(run, "Publishing fix branch to GitHub (best effort)...", step="publish")
-                        publish_cmd = (
-                            f"cd {repo_dir} && "
-                            f"git config user.name 'sandboxed-ci-bot' && "
-                            f"git config user.email 'sandboxed-ci-bot@users.noreply.github.com' && "
-                            "printf '__pycache__/\n*.pyc\n.pytest_cache/\n' > .gitignore && "
-                            f"git checkout -b {sh_quote('sandboxed-ci/fix-' + run.id)} && "
-                            "git add -A && git reset -- __pycache__ tests/__pycache__ .pytest_cache >/dev/null 2>&1 || true && "
-                            f"git commit -m {sh_quote('fix: automated repair for ' + run.id)} && "
-                            f"git push {sh_quote(run.repo_url.replace('https://github.com/', 'https://x-access-token:' + settings.github_token + '@github.com/', 1))} HEAD:{sh_quote('sandboxed-ci/fix-' + run.id)}"
-                        )
-                        display_publish = publish_cmd.replace(settings.github_token, '[REDACTED]') if settings.github_token else publish_cmd
-                        out, code = await self._run_cmd(run, provider, sandbox_id, publish_cmd, step="publish", timeout=180, check=False, display_command=display_publish)
-                        if code == 0:
-                            run.result['published_branch'] = f"sandboxed-ci/fix-{run.id}"
-                            await self._emit(run, f"Pushed branch sandboxed-ci/fix-{run.id}", level=EventLevel.SUCCESS, step="publish")
-                        else:
-                            await self._emit(run, f"Branch push skipped/failed (non-fatal): {(out or '')[-500:]}", level=EventLevel.ERROR, step="publish")
-                except Exception as pub_e:
-                    await self._emit(run, f"Publish step error (non-fatal): {self._redact(str(pub_e))}", level=EventLevel.ERROR, step="publish")
+                await self._publish_fix(run, provider, sandbox.id, repo_dir, fix_result)
                 run.status = RunStatus.SUCCEEDED
                 await self._emit(run, "Fix verified: tests now pass.", type="done", level=EventLevel.SUCCESS, step="done", data={"status": run.status.value})
             else:
                 run.status = RunStatus.FAILED
                 run.error = fix_result.get("error") or "Reproduction failed and no verified fix was produced."
                 await self._emit(run, run.error, type="done", level=EventLevel.ERROR, step="done", data={"status": run.status.value})
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             run.status = RunStatus.FAILED
             run.error = self._redact(str(e))
             tb = traceback.format_exc()
             await self._emit(run, f"Run failed: {run.error}\n{tb[-4000:]}", type="error", level=EventLevel.ERROR, step="error", data={"traceback": tb[-8000:]})
         finally:
-            if sandbox_id and provider is not None:
+            self._save_run(run)
+
+    async def _publish_fix(
+        self,
+        run: RunState,
+        provider: SandboxProvider,
+        sandbox_id: str,
+        repo_dir: str,
+        fix_result: dict[str, Any],
+    ) -> None:
+        """Push the fix branch and open a PR against the selected base branch."""
+        if parse_github_repo(run.repo_url) is None or not settings.github_token:
+            await self._emit(
+                run,
+                "Fix verified locally. Branch/PR publishing is skipped (no GitHub token).",
+                level=EventLevel.INFO,
+                step="publish",
+            )
+            return
+
+        base_branch = run.base_branch or "main"
+        fix_branch = build_fix_branch(base_branch, run.id)
+        run.result["fix_branch"] = fix_branch
+        run.result["base_branch"] = base_branch
+        self._save_run(run)
+
+        try:
+            await self._emit(
+                run,
+                f"Publishing fix branch {fix_branch} (based on {base_branch})...",
+                step="publish",
+            )
+            auth_url = run.repo_url.replace(
+                "https://github.com/",
+                f"https://x-access-token:{settings.github_token}@github.com/",
+                1,
+            )
+            publish_cmd = (
+                f"cd {repo_dir} && "
+                "git config user.name 'sandboxed-ci-bot' && "
+                "git config user.email 'sandboxed-ci-bot@users.noreply.github.com' && "
+                "printf '__pycache__/\n*.pyc\n.pytest_cache/\n' > .gitignore && "
+                f"git checkout -b {sh_quote(fix_branch)} && "
+                "git add -A && git reset -- __pycache__ tests/__pycache__ .pytest_cache >/dev/null 2>&1 || true && "
+                f"git commit -m {sh_quote('fix: automated repair for ' + run.id)} && "
+                f"git push {sh_quote(auth_url)} HEAD:{sh_quote(fix_branch)}"
+            )
+            display_publish = publish_cmd.replace(settings.github_token, "[REDACTED]")
+            out, code = await self._run_cmd(
+                run,
+                provider,
+                sandbox_id,
+                publish_cmd,
+                step="publish",
+                timeout=180,
+                check=False,
+                display_command=display_publish,
+            )
+            if code != 0:
+                await self._emit(
+                    run,
+                    f"Branch push failed (non-fatal): {(out or '')[-500:]}",
+                    level=EventLevel.ERROR,
+                    step="publish",
+                )
+                return
+
+            run.result["published_branch"] = fix_branch
+            self._save_run(run)
+            await self._emit(
+                run,
+                f"Pushed branch {fix_branch} (base: {base_branch}).",
+                level=EventLevel.SUCCESS,
+                step="publish",
+                data={"branch": fix_branch, "base_branch": base_branch},
+            )
+
+            title = _pull_request_title(run)
+            body = _pull_request_body(run, fix_result, fix_branch, base_branch)
+            pr = await open_pull_request(
+                run.repo_url,
+                settings.github_token,
+                head=fix_branch,
+                base=base_branch,
+                title=title,
+                body=body,
+            )
+            pr_url = pr.get("html_url")
+            if pr_url:
+                run.pr_url = pr_url
+                run.result["pr_url"] = pr_url
+                self._save_run(run)
+                await self._emit(
+                    run,
+                    f"Opened pull request: {pr_url}",
+                    level=EventLevel.SUCCESS,
+                    step="publish",
+                    data={"pr_url": pr_url, "branch": fix_branch, "base_branch": base_branch},
+                )
+
+            # Best effort: link the PR back to the issue it came from.
+            issue_number = run.issue_number or extract_issue_number(run.issue_text, run.repo_url)
+            if issue_number and pr_url:
                 try:
-                    await self._emit(run, f"Cleaning up sandbox {sandbox_id}...", step="cleanup")
-                    await provider.destroy(sandbox_id)
-                    await self._emit(run, "Sandbox destroyed.", level=EventLevel.SUCCESS, step="cleanup")
-                except Exception as e:
-                    await self._emit(run, f"Sandbox cleanup warning: {e}", level=EventLevel.ERROR, step="cleanup")
-            await self._emit(run, "Event stream closed.", type="stream_end", level=EventLevel.INFO, step="done")
+                    comment = (
+                        f"SandBoxed-CI opened a fix for this issue: {pr_url}\n\n"
+                        f"- Run: `{run.id}`\n"
+                        f"- Base branch: `{base_branch}`\n"
+                        f"- Fix branch: `{fix_branch}`"
+                    )
+                    await comment_on_issue(
+                        run.repo_url, settings.github_token, issue_number, comment
+                    )
+                    await self._emit(
+                        run,
+                        f"Linked the pull request in issue #{issue_number}.",
+                        level=EventLevel.SUCCESS,
+                        step="publish",
+                    )
+                except Exception as exc:
+                    await self._emit(
+                        run,
+                        f"Could not comment on issue #{issue_number} (non-fatal): {self._redact(str(exc))}",
+                        level=EventLevel.ERROR,
+                        step="publish",
+                    )
+        except Exception as exc:
+            await self._emit(
+                run,
+                f"Publish step error (non-fatal): {self._redact(str(exc))}",
+                level=EventLevel.ERROR,
+                step="publish",
+            )
 
     async def _collect_context(self, run: RunState, provider: SandboxProvider, sandbox_id: str, repo_dir: str) -> str:
         """Gather lightweight repo context for the LLM (using shell commands only)."""
@@ -334,6 +725,7 @@ class RunManager:
 
         prompt = _build_fix_prompt(
             repo_url=run.repo_url,
+            base_branch=run.base_branch,
             issue_text=run.issue_text,
             command=run.command,
             reproduction_output=reproduction_output,
@@ -415,7 +807,75 @@ class RunManager:
         return {"status": "failed", "error": "tests_still_failing", "model": resp.model, "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000:]}
 
 
-def _build_fix_prompt(*, repo_url: str, issue_text: str, command: str, reproduction_output: str, context: str) -> str:
+def _branch_from_output(output: str) -> str:
+    """Return a valid branch name from git output, or an empty string."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    candidate = lines[-1]
+    if candidate == "HEAD" or ".." in candidate:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", candidate):
+        return ""
+    return candidate
+
+
+def _pull_request_title(run: RunState) -> str:
+    source = (run.issue_title or run.issue_text or "").strip().splitlines()
+    first = source[0].strip() if source else ""
+    if not first:
+        first = f"automated repair for {run.id}"
+    if len(first) > 72:
+        first = first[:69] + "..."
+    return f"fix: {first}"
+
+
+def _pull_request_body(
+    run: RunState,
+    fix_result: dict[str, Any],
+    fix_branch: str,
+    base_branch: str,
+) -> str:
+    analysis = (fix_result.get("analysis") or "(no analysis provided)")[:3000]
+    commands = fix_result.get("commands") or []
+    verify = (fix_result.get("verify_output") or "")[-2500:]
+    issue = (run.issue_text or "(no issue description provided)")[:2000]
+    command_lines = "\n".join(f"- `{c}`" for c in commands) or "- (none recorded)"
+    issue_ref = f"\nCloses #{run.issue_number}\n" if run.issue_number else ""
+    return f"""Automated fix generated by **SandBoxed-CI**.
+{issue_ref}
+## Context
+- Run: `{run.id}`
+- Repository: {run.repo_url}
+- Base branch: `{base_branch}`
+- Fix branch: `{fix_branch}`
+- Reproduction command: `{run.command}`
+
+## Issue / report
+{issue}
+
+## Root cause
+{analysis}
+
+## Changes
+{command_lines}
+
+## Verification
+```text
+{verify}
+```
+"""
+
+
+def _build_fix_prompt(
+    *,
+    repo_url: str,
+    base_branch: str,
+    issue_text: str,
+    command: str,
+    reproduction_output: str,
+    context: str,
+) -> str:
     issue = issue_text.strip() or "(no issue description provided)"
     return f"""You are an autonomous CI repair agent. A repository test/command is failing in a clean sandbox.
 Propose a minimal, safe fix.
@@ -433,6 +893,7 @@ Rules:
 - do not reinstall dependencies.
 
 Repository: {repo_url}
+Base branch: {base_branch or "(repository default)"}
 Issue/bug report:
 {issue}
 
@@ -476,4 +937,10 @@ def sh_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
-run_manager = RunManager()
+store = None
+try:
+    store = RunStore(settings.state_db_path)
+except Exception:  # pragma: no cover - app must still start without persistence
+    logger.exception("Run persistence disabled (could not open %s)", settings.state_db_path)
+
+run_manager = RunManager(store=store)

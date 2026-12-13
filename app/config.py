@@ -16,13 +16,22 @@ class Settings(BaseSettings):
     api_key: str = ""
     model: str = ""
 
-    # GitHub
+    # GitHub (clone/push/PR/issues). Needs contents:write and pull_requests:write.
     github_token: str = ""
 
     # App
     app_host: str = "0.0.0.0"
     app_port: int = 8000
     demo_mode: bool = False  # when true, simulate sandbox actions (no API calls)
+
+    # Persistence and run lifecycle
+    state_db_path: str = "data/runs.db"
+    run_timeout_seconds: int = 900
+
+    # Optional API protection. When set, /api endpoints require X-API-Token
+    # (or Authorization: Bearer ...). Leave empty for local development.
+    api_token: str = ""
+    rate_limit_per_minute: int = 5
 
 
 settings = Settings()
