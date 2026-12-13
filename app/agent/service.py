@@ -24,7 +24,7 @@ class RunState:
     status: RunStatus
     repo_url: str
     issue_text: str
-    command: str = "pytest -q"
+    command: str = "python3 -m pytest -q"
     sandbox_id: str | None = None
     pr_url: str | None = None
     error: str | None = None
@@ -48,7 +48,7 @@ class RunManager:
     def list(self) -> list[RunState]:
         return list(self.runs.values())
 
-    async def start_run(self, *, repo_url: str, issue_text: str, command: str = "pytest -q") -> RunState:
+    async def start_run(self, *, repo_url: str, issue_text: str, command: str = "python3 -m pytest -q") -> RunState:
         self._prune_runs()
         run = RunState(
             id=f"run_{uuid.uuid4().hex[:10]}",

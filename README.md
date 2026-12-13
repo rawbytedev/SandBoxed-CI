@@ -1,61 +1,109 @@
 # SandBoxed-CI
 
-**SandBoxed-CI** is an autonomous CI debugging agent for the [Agent Stack 48 hackathon](https://lablab.build/ai-hackathons/agent-stack-48-ai-agents-hackathon).
+**Autonomous CI debugging in a disposable sandbox.**
 
-It takes a repository + a reproduction command (and optional bug report), spins up an isolated **Sandcovery** sandbox, clones the repo, installs dependencies, runs the reproduction command, and (when an LLM API key is configured) asks the LLM for a minimal fix, applies it in the sandbox, and re-runs tests. Progress is streamed live to a web UI.
+SandBoxed-CI takes a Git repository, a failing command, and an optional issue
+report. It provisions an isolated sandbox, installs the project, reproduces the
+failure, asks an LLM for a minimal source fix, applies it, re-runs the tests, and
+pushes a fix branch — streaming every step to a live dashboard.
 
-## What works now (MVP)
+Built for the [Agent Stack 48 hackathon](https://lablab.build/ai-hackathons/agent-stack-48-ai-agents-hackathon).
 
-- **FastAPI backend** with a run manager and per-run event stream (SSE)
-- **Provider-agnostic sandbox interface** (`app/sandbox/base.py`) with:
-  - `SandcoveryProvider` (real Sandcovery REST API)
-  - `MockSandboxProvider` (local/demo mode, no external calls)
-- **Live dashboard UI** to start runs and watch sandbox logs/commands in real time
-- **Sandbox connectivity test** endpoint/button (create → exec → destroy)
-- **Core agent flow**: provision sandbox → install git if needed → clone repo → detect/install deps → run reproduction command → collect context → LLM-proposed fix commands → re-run tests → cleanup
+---
 
-## Architecture
+## Why
+
+CI failures are slow to debug and often impossible to reproduce locally. Instead
+of a developer manually rebuilding the environment, SandBoxed-CI automates the
+whole loop:
+
+1. **Reproduce** the failure in a clean, disposable sandbox.
+2. **Diagnose** it with an LLM using focused repository context.
+3. **Fix** it with ordinary shell commands inside that sandbox.
+4. **Verify** the fix by re-running the same command.
+5. **Publish** the result as a fix branch for review.
+
+The run is observable end to end — no black-box agent.
+
+## Features
+
+- **Live dashboard** — sandbox provisioning, commands, output, diff, and
+  verification stream over Server-Sent Events.
+- **Swappable sandbox provider** — a small `SandboxProvider` protocol with a real
+  [Sandcovery](https://www.sandcovery.com) implementation and a mock provider for
+  credit-free demos.
+- **Three agent capabilities only** — clone a repo, run a shell command, and
+  publish a branch. File inspection and editing use standard shell tooling inside
+  the sandbox; there is no custom file-edit protocol.
+- **Provider-agnostic LLM client** — minimal REST client with retries, automatic
+  fallback to lighter models when the primary is rate-limited, and the default
+  model defined in code.
+- **Safe defaults** — secrets stay in `.env`, are redacted from all output, and
+  sandboxes are destroyed when a run finishes.
+- **Zero external services for demos** — `DEMO_MODE=true` runs the full flow
+  against an in-process mock sandbox.
+
+## How it works
 
 ```text
-Browser UI (static)  --POST /api/runs-->  FastAPI RunManager
-       ^                                         |
-       |  SSE /api/runs/{id}/events              | background task
-       +-----------------------------------------+
-                                                 |
-                                                 v
-                                      SandboxProvider (abstract)
-                                         /               \
-                          SandcoveryProvider (REST)     MockSandboxProvider
-                                         |
-                                         v
-                                 Sandcovery sandbox VM
-                            (git clone / install / test / patch)
+Browser (static dashboard)
+   │  POST /api/runs                         SSE /api/runs/{id}/events
+   ▼                                                ▲
+FastAPI  ──►  RunManager  ──►  background run task ─┘
+                   │
+                   ▼
+          SandboxProvider (protocol)
+             ├── SandcoveryProvider  → real sandbox VM over REST
+             └── MockSandboxProvider → local simulation for demos
+                   │
+                   ▼
+          clone ─► install deps ─► reproduce ─► analyze ─► fix ─► verify ─► publish
 ```
+
+Each run executes the following pipeline:
+
+| Step | What happens |
+| --- | --- |
+| `provision` | Create a sandbox through the configured provider. |
+| `setup` | Install `git` if missing; report tool versions. |
+| `clone` | Clone the repository (token-authenticated for GitHub when configured). |
+| `deps` | Install dependencies heuristically (`requirements.txt`, `pyproject.toml`, or `package.json`). |
+| `reproduce` | Run the reproduction command. If it passes, the run succeeds with nothing to fix. |
+| `analyze` | Collect focused source/test context from the sandbox. |
+| `fix` | Ask the LLM for a minimal fix expressed as shell commands; apply them. |
+| `verify` | Re-run the command and confirm the failure is gone. |
+| `publish` | Commit the diff and push a `sandboxed-ci/…` branch (best effort). |
+| `cleanup` | Destroy the sandbox. |
+
+The default reproduction command is `python3 -m pytest -q`, which works without
+requiring the `pytest` executable to be on `PATH`.
 
 ## Project layout
 
 ```text
 app/
-  main.py                # FastAPI app + API routes + static UI serving
-  config.py              # env settings (pydantic-settings)
+  main.py                # FastAPI app, API routes, static dashboard
+  config.py              # Environment settings (pydantic-settings)
   agent/
-    events.py            # RunEvent + EventBus (SSE pub/sub)
-    llm.py               # LLM REST client + DEFAULT_MODEL
-    service.py           # RunManager + agent execution/fix loop
+    events.py            # RunEvent + EventBus (SSE pub/sub, bounded history)
+    llm.py               # LLM REST client, default model, fallback chain
+    service.py           # RunManager + execution/fix/verify/publish loop
   sandbox/
     base.py              # SandboxProvider protocol + result models
     sandcovery.py        # Sandcovery REST implementation
-    mock.py              # Local mock provider
+    mock.py              # Local mock provider (demo mode)
     factory.py           # Provider selection
   static/
-    index.html           # Dashboard UI
-    styles.css           # Styling
+    index.html           # Dashboard
+    styles.css
     app.js               # UI logic + SSE client
+tests/
+  test_units.py          # Unit tests for run lifecycle/config/LLM helpers
 ```
 
-## Setup
+## Quick start
 
-### 1) Python env
+### 1. Install
 
 ```bash
 python -m venv .venv
@@ -63,77 +111,158 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-> Note: this project uses `pydantic-settings` (declared in `requirements.txt`). Install deps inside the venv before running the app.
-
-### 2) Configure environment
+### 2. Configure
 
 ```bash
 cp .env.example .env
-# edit .env with your keys
+# Edit .env and add your keys.
 ```
 
-Required for real sandbox runs:
+Real sandbox runs require `SANDCOVERY_API_KEY`. The fix loop requires `API_KEY`.
+Without `SANDCOVERY_API_KEY` (or with `DEMO_MODE=true`) the app uses the mock
+sandbox, so you can try the full flow without external calls.
 
-- `SANDCOVERY_API_KEY` (from https://www.sandcovery.com)
-
-Optional / required for the fix loop:
-
-- `API_KEY` — LLM API key used by the fix loop (provider-agnostic name)
-- `MODEL` — *optional* override. The default model (`DEFAULT_MODEL`) is defined
-  directly in `app/agent/llm.py`, so you normally do not set this.
-- `GITHUB_TOKEN` — push the fix branch / open a PR (needs contents: write)
-
-If no `SANDCOVERY_API_KEY` is set, the app falls back to **demo mode** (mock sandbox) so the UI/flow can be developed without consuming credits.
-
-### 3) Run the app
-
-Use the **venv** Python/uvicorn (recommended):
+### 3. Run
 
 ```bash
-source .venv/bin/activate
-python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-# or
-.venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Open http://localhost:8000
+Open **http://localhost:8000**.
 
-### 4) Tests
+> Use the virtualenv's Python. A system `uvicorn` may point at a different
+> interpreter and fail to import the app's dependencies.
+
+### 4. Start a run
+
+Fill in the repository URL, the issue/reproduction notes, and the command (the
+default is `python3 -m pytest -q`), then watch the timeline.
+
+Via the API:
 
 ```bash
-.venv/bin/python -m pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q tests
+curl -X POST http://localhost:8000/api/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "repo_url": "https://github.com/owner/repo.git",
+    "issue_text": "add() subtracts instead of adding; python3 -m pytest -q fails.",
+    "command": "python3 -m pytest -q"
+  }'
 ```
 
-## Why `uvicorn ...` may fail but `python -m uvicorn ...` works
+## Configuration
 
-If `uvicorn` resolves to a system binary (e.g. `/usr/bin/uvicorn`), that script may use the system Python and ignore your venv/user site packages (on this machine it is shebanged as `#!/usr/bin/python3 -sP`). The app's dependencies (`fastapi`, `pydantic-settings`, etc.) are installed in `.venv`, so the system uvicorn cannot import them.
+All settings are read from `.env` (and the process environment). See
+`.env.example` for a template.
 
-`python -m uvicorn ...` works when `python` is the venv interpreter (after `source .venv/bin/activate`) because module resolution uses that interpreter's environment. To be explicit, run `.venv/bin/python -m uvicorn ...` or `.venv/bin/uvicorn ...`.
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `SANDCOVERY_API_KEY` | For real runs | — | Sandcovery API key. Missing key → mock sandbox. |
+| `SANDCOVERY_BASE_URL` | No | `https://www.sandcovery.com/api/v1` | Sandcovery API base URL. |
+| `SANDCOVERY_SLUG` | No | `sandcovery/2x4:cheapest` | Sandbox image/profile. |
+| `SANDCOVERY_TTL_SECONDS` | No | `600` | Sandbox time-to-live. |
+| `SANDBOX_PROVIDER` | No | `sandcovery` | `sandcovery` or `mock`. |
+| `API_KEY` | For the fix loop | — | LLM API key. |
+| `MODEL` | No | client default | Optional model override. The default is `DEFAULT_MODEL` in `app/agent/llm.py`. |
+| `GITHUB_TOKEN` | For push | — | Used for cloning and pushing fix branches (needs `contents: write`). |
+| `APP_HOST` | No | `0.0.0.0` | Bind host. |
+| `APP_PORT` | No | `8000` | Bind port. |
+| `DEMO_MODE` | No | `false` | Force the mock sandbox. |
 
-## Sandcovery notes (from live API test)
-
-Validated against Sandcovery API (Dec 2026):
-
-- `POST /api/v1/sandboxes` creates a sandbox (example: `sandcovery/2x4:cheapest`, EC2-backed)
-- `POST /api/v1/sandboxes/{id}/exec` runs shell commands and returns `exit_code/stdout/stderr`
-- `DELETE /api/v1/sandboxes/{id}` destroys the sandbox
-- The tested Amazon Linux sandbox had `python3`, `curl`, `tar` preinstalled but **not** `git`
-  - the agent bootstraps git with `yum install -y git` when missing
+Never commit `.env`. It is gitignored, and secrets are redacted from command
+output, events, run results, and logs.
 
 ## API
 
-- `GET /api/health` — health/config summary
-- `GET /api/config` — non-secret config flags
-- `POST /api/sandbox/test` — create+exec+destroy smoke test
-- `POST /api/runs` — start a run (`repo_url`, `issue_text`, `command`)
-- `GET /api/runs` — list runs
-- `GET /api/runs/{id}` — run details + event history
-- `GET /api/runs/{id}/events` — SSE live event stream
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/health`, `/api/health` | Health and non-secret config summary. |
+| `GET` | `/api/config` | Provider/model flags. |
+| `POST` | `/api/sandbox/test` | Create → exec → destroy smoke test. |
+| `POST` | `/api/runs` | Start a run (`repo_url`, `issue_text`, `command`). |
+| `GET` | `/api/runs` | List runs. |
+| `GET` | `/api/runs/{id}` | Run details, result, and event history. |
+| `GET` | `/api/runs/{id}/events` | SSE stream of live events. |
 
-## Next milestones
+A `POST /api/runs` response looks like:
 
-1. **Harden LLM fix loop**: better file targeting, multi-iteration retries, safer command guardrails
-2. **GitHub PR creation**: branch, commit, push, open PR with root-cause summary
-3. **Better repo understanding**: targeted file reads/diffs via shell commands (no custom file-edit tool reinvented)
-4. **Demo hardening**: curated failing-repo scenario + recorded fallback demo
+```json
+{ "run_id": "run_439272794d", "status": "queued" }
+```
+
+A completed run result includes the reproduction status, the chosen model, the
+LLM's analysis and commands, verification output, and the published branch (when
+push succeeds).
+
+## Sandbox providers
+
+Agent code depends only on the protocol in `app/sandbox/base.py`:
+
+```python
+class SandboxProvider(Protocol):
+    async def create(self, *, ttl_seconds: int | None = None) -> SandboxInfo: ...
+    async def exec(self, sandbox_id: str, command: str, *, timeout_seconds: int | None = None) -> ExecResult: ...
+    async def destroy(self, sandbox_id: str) -> None: ...
+    async def get(self, sandbox_id: str) -> SandboxInfo: ...
+```
+
+To add a provider (Docker, Firecracker, another cloud sandbox):
+
+1. Implement `SandboxProvider` in `app/sandbox/`.
+2. Return `SandboxInfo` / `ExecResult` from `app/sandbox/base.py`.
+3. Register it in `app/sandbox/factory.py`.
+
+No agent logic changes are required.
+
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+python3 -m pytest -q tests
+```
+
+For an end-to-end check without credits:
+
+```bash
+DEMO_MODE=true python3 -m uvicorn app.main:app --port 8010
+```
+
+## Reliability and guardrails
+
+- **Provider setup failures** are caught and mark the run `failed` instead of
+  leaving it stuck in `running`.
+- **Background tasks** are strongly referenced and log unexpected exceptions.
+- **LLM retries** handle transient `5xx` responses and empty outputs; `404`/`429`
+  move to the next model in `FALLBACK_MODELS`.
+- **Bounded memory** — event history and the run registry are capped.
+- **Secret redaction** is applied to commands, output, errors, and results.
+- **Repo URL validation** accepts only HTTP(S), SSH, `git://`, and `git@` forms.
+- **Sandbox cleanup** runs after success, failure, and cancellation of the run
+  body.
+- **SSE streams close** on `stream_end`, so finished runs do not reconnect
+  forever.
+
+## Limitations
+
+- Runs are kept in memory; restarting the server clears history.
+- A successful fix pushes a branch but does not open a pull request yet.
+- The fix loop is single-shot per run (no multi-iteration repair loop).
+- Repository context is collected heuristically (no full project index).
+- There is no authentication or rate limiting on the API — bind to localhost or
+  put it behind an authenticated proxy before exposing it.
+- The API has no overall run timeout or cancel endpoint yet.
+- LLM free-tier quotas can be tight; the fallback chain mitigates this but does
+  not remove it.
+
+## Roadmap
+
+- Automatic pull request creation with a root-cause summary and issue link.
+- Persistent run history (SQLite) and resumable runs.
+- Cancel/overall timeout controls.
+- Safer command policy and sandbox egress restrictions.
+- Multi-iteration repair with targeted test selection.
+
+## License
+
+This project was built for the Agent Stack 48 hackathon. Add a license before
+redistributing.

@@ -182,7 +182,9 @@
       if (!res.ok) throw new Error('Run not found');
       const run = await res.json();
       runTitle.textContent = `Run ${run.id}`;
-      runSubtitle.textContent = run.issue_text ? run.issue_text.slice(0, 140) : 'Reproduce and diagnose the reported issue in an isolated sandbox.';
+      const issueText = (run.issue_text || '').trim();
+      runSubtitle.textContent = issueText || 'Reproduce and diagnose the reported issue in an isolated sandbox.';
+      runSubtitle.classList.toggle('issue-text', Boolean(issueText));
       metaRunId.textContent = run.id;
       metaSandbox.textContent = run.sandbox_id || 'provisioning...';
       metaRepo.textContent = run.repo_url || '—';
@@ -270,7 +272,7 @@
     e.preventDefault();
     const repoUrl = $('repo-url').value.trim();
     const issueText = $('issue-text').value.trim();
-    const command = $('command').value.trim() || 'pytest -q';
+    const command = $('command').value.trim() || 'python3 -m pytest -q';
     if (!repoUrl) return;
     await createRun(repoUrl, issueText, command);
   });

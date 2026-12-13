@@ -172,6 +172,16 @@ body {
   line-height: 1.65;
   max-width: 720px;
 }
+/* Full issue text: preserve author line breaks and scroll long reports
+   instead of truncating them. */
+.panel-sub.issue-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 132px;
+  overflow-y: auto;
+  padding-right: 8px;
+  scrollbar-width: thin;
+}
 
 /* Form */
 .form { display: flex; flex-direction: column; gap: 16px; }

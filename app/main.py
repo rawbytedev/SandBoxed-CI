@@ -44,7 +44,7 @@ def _demo_mode() -> bool:
 class RunRequest(BaseModel):
     repo_url: str = Field(..., min_length=1, description="Public Git repository URL")
     issue_text: str = Field("", description="Bug report / issue description")
-    command: str = Field("pytest -q", min_length=1, description="Test command to reproduce the issue")
+    command: str = Field("python3 -m pytest -q", min_length=1, description="Test command to reproduce the issue")
 
     @field_validator("repo_url")
     @classmethod
