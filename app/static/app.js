@@ -45,6 +45,7 @@
   let repoLoadToken = 0;
   let issueCache = new Map();
   let repoDebounce = null;
+  let defaultRepoUrl = '';
   // Events are replayed by SSE after the snapshot is rendered; track IDs so
   // each event is shown exactly once.
   const renderedEventIds = new Set();
@@ -173,6 +174,7 @@
     try {
       const res = await apiFetch('/api/config');
       const cfg = await res.json();
+      if (cfg.default_repo_url) defaultRepoUrl = cfg.default_repo_url;
       const model = cfg.model ? ` · ${cfg.model}` : '';
       if (cfg.demo_mode) {
         setProviderPill('warn', `Demo mode (mock sandbox)${model}`);
@@ -479,14 +481,21 @@
   });
 
   demoBtn.addEventListener('click', async () => {
-    repoUrlInput.value = 'https://github.com/octocat/Hello-World.git';
-    issueText.value = 'Demo scenario: clone the repository in a sandbox, run a quick command, and show live logs. (Replace with a repo that has a failing test for a full reproduction demo.)';
-    $('command').value = "python3 -c \"print('hello from sandbox')\" && ls -la | head";
+    // Demo against the bundled test repo. Prefer a seeded bug branch so the
+    // run actually reproduces a failure instead of passing on main.
+    repoUrlInput.value = defaultRepoUrl || repoUrlInput.value;
+    issueText.value = 'Demo run against the bundled test repository. The selected bug branch fails its tests; the agent should reproduce the failure, apply a fix, verify it, and publish a pull request.';
+    $('command').value = 'python3 -m pytest -q';
     baseBranchInput.value = '';
     useExistingIssue.checked = false;
     issuePicker.classList.add('hidden');
-    repoUrlInput.focus();
     await loadRepoInfo({ force: true });
+    const branches = ((repoInfo && repoInfo.branches) || [])
+      .map((branch) => branch && branch.name)
+      .filter(Boolean);
+    const bugBranch = branches.find((name) => name.startsWith('bug/'));
+    if (bugBranch) baseBranchInput.value = bugBranch;
+    repoUrlInput.focus();
   });
 
   apiTokenInput.addEventListener('input', () => {
@@ -518,8 +527,15 @@
   });
 
   // Init
-  apiTokenInput.value = storedToken();
-  loadConfig();
-  refreshRuns();
-  setInterval(refreshRuns, 4000);
+  (async () => {
+    apiTokenInput.value = storedToken();
+    const cfg = await loadConfig();
+    if (cfg && cfg.default_repo_url && !repoUrlInput.value.trim()) {
+      repoUrlInput.value = cfg.default_repo_url;
+    }
+    // Populate the base-branch datalist for the preloaded repository.
+    loadRepoInfo();
+    refreshRuns();
+    setInterval(refreshRuns, 4000);
+  })();
 })();

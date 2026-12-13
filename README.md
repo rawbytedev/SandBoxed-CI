@@ -9,6 +9,15 @@ opens a pull request — streaming every step to a live dashboard.
 
 Built for the [Agent Stack 48 hackathon](https://lablab.build/ai-hackathons/agent-stack-48-ai-agents-hackathon).
 
+> **Note for judges** — The dashboard is preloaded with
+> [`rawbytedev/SandBoxed-CI-Test`](https://github.com/rawbytedev/SandBoxed-CI-Test)
+> and its seeded `bug/*` branches, so you can start a run immediately. The
+> bundled `GITHUB_TOKEN` was generated for that repository only, so cloning,
+> pushing fix branches, opening pull requests, and commenting on issues work
+> **only against that repo**. Other public repositories can still be cloned and
+> reproduced, but publishing will fail unless you supply a token with access to
+> them.
+
 ---
 
 ## Why
@@ -168,10 +177,11 @@ sudo systemctl enable --now sandboxed-ci
 
 ### 4. Start a run
 
-Fill in the repository URL, optionally choose a base branch and an existing
-issue, then start the run and watch the timeline. The base branch field
-autocompletes from the repository; leave it empty to use the detected default.
-The issue picker loads open GitHub issues and fills in the report text.
+The repository field is already filled with the demo repository above. Pick a
+seeded `bug/*` base branch (or press **Load demo scenario**), then start the run
+and watch the timeline. The base branch field autocompletes from the repository;
+leave it empty to use the detected default. The issue picker loads open GitHub
+issues and fills in the report text.
 
 Via the API:
 
@@ -206,7 +216,8 @@ All settings are read from `.env` (and the process environment). See
 | `SANDBOX_PROVIDER` | No | `sandcovery` | `sandcovery` or `mock`. |
 | `API_KEY` | For the fix loop | — | LLM API key. |
 | `MODEL` | No | client default | Optional model override. The default is `DEFAULT_MODEL` in `app/agent/llm.py`. |
-| `GITHUB_TOKEN` | For push/PR | — | Clone/push/PR token (`contents: write`, `pull_requests: write`, optional `issues: write`). |
+| `GITHUB_TOKEN` | For push/PR | — | Clone/push/PR token (`contents: write`, `pull_requests: write`, optional `issues: write`). The bundled token is scoped to the demo repo. |
+| `DEFAULT_REPO_URL` | No | `https://github.com/rawbytedev/SandBoxed-CI-Test.git` | Preloaded repository and fallback for `POST /api/runs` when `repo_url` is omitted. |
 | `APP_HOST` | No | `0.0.0.0` | Bind host. |
 | `APP_PORT` | No | `8000` | Bind port. |
 | `DEMO_MODE` | No | `false` | Force the mock sandbox. |
@@ -226,11 +237,15 @@ output, events, run results, and logs.
 | `GET` | `/api/config` | Provider/model flags and limits. |
 | `GET` | `/api/repos/info?repo_url=…` | Default branch, branches, and open GitHub issues. |
 | `POST` | `/api/sandbox/test` | Create → exec → destroy smoke test. |
-| `POST` | `/api/runs` | Start a run (repo, issue, command, base branch, issue link). |
+| `POST` | `/api/runs` | Start a run (repo, issue, command, base branch, issue link). `repo_url` defaults to `DEFAULT_REPO_URL`. |
 | `POST` | `/api/runs/{id}/cancel` | Request cancellation of a queued/running run. |
 | `GET` | `/api/runs` | List runs (newest first). |
 | `GET` | `/api/runs/{id}` | Run details, result, and event history. |
 | `GET` | `/api/runs/{id}/events` | SSE stream of live events. |
+
+`repo_url` may be omitted to run against `DEFAULT_REPO_URL` (the preloaded demo
+repository). In the example above, `base_branch` is a seeded bug branch, which
+is why the run reproduces a failure.
 
 A `POST /api/runs` response looks like:
 

@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     # GitHub (clone/push/PR/issues). Needs contents:write and pull_requests:write.
     github_token: str = ""
 
+    # Repository preloaded in the dashboard and used by POST /api/runs when
+    # repo_url is omitted. The bundled token is scoped to this demo repo.
+    default_repo_url: str = "https://github.com/rawbytedev/SandBoxed-CI-Test.git"
+
     # App
     app_host: str = "0.0.0.0"
     app_port: int = 8000

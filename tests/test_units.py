@@ -88,9 +88,17 @@ def test_event_ids_unique_and_history_capped():
 def test_repo_url_validation():
     assert RunRequest(repo_url="https://github.com/a/b.git").repo_url == "https://github.com/a/b.git"
     assert RunRequest(repo_url="git@github.com:a/b.git").repo_url == "git@github.com:a/b.git"
-    for bad in ["file:///etc/passwd", "javascript:alert(1)", "not a url"]:
+    for bad in ["", "file:///etc/passwd", "javascript:alert(1)", "not a url"]:
         with pytest.raises(ValidationError):
             RunRequest(repo_url=bad)
+
+
+def test_default_repo_url_preloaded_in_request_and_config(monkeypatch):
+    monkeypatch.setattr(settings, "default_repo_url", "https://github.com/example/default.git")
+    # Omitting repo_url falls back to the configured default.
+    assert RunRequest().repo_url == "https://github.com/example/default.git"
+    cfg = TestClient(app).get("/api/config").json()
+    assert cfg["default_repo_url"] == "https://github.com/example/default.git"
 
 
 def test_redaction_hides_configured_secrets(monkeypatch):

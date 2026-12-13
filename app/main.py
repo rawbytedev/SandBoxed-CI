@@ -13,7 +13,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agent.llm import resolve_model
 from app.agent.service import DEFAULT_COMMAND, run_manager, store
@@ -120,7 +120,15 @@ def _demo_mode() -> bool:
 
 
 class RunRequest(BaseModel):
-    repo_url: str = Field(..., min_length=1, description="Public Git repository URL")
+    # Validate the default too, so an invalid DEFAULT_REPO_URL fails loudly
+    # instead of silently bypassing the URL checks.
+    model_config = ConfigDict(validate_default=True)
+
+    repo_url: str = Field(
+        default_factory=lambda: settings.default_repo_url,
+        min_length=1,
+        description="Git repository URL. Defaults to the configured demo repository.",
+    )
     issue_text: str = Field("", description="Bug report / issue description")
     command: str = Field(DEFAULT_COMMAND, min_length=1, description="Test command to reproduce the issue")
     base_branch: str = Field("", description="Branch to fix. Empty means the repository default branch.")
@@ -168,6 +176,7 @@ async def config() -> dict[str, Any]:
         "default_slug": settings.sandcovery_slug,
         "default_ttl_seconds": settings.sandcovery_ttl_seconds,
         "default_command": DEFAULT_COMMAND,
+        "default_repo_url": settings.default_repo_url,
         "run_timeout_seconds": settings.run_timeout_seconds,
         "persistence": store is not None,
         "auth_required": bool(settings.api_token),

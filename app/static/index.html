@@ -38,15 +38,16 @@
           <div>
             <p class="eyebrow">New run</p>
             <h2>Reproduce & Fix a Bug</h2>
-            <p class="panel-sub">Point the agent at a repo and a failing command. It will spin up an isolated Sandcovery sandbox, reproduce the issue, and (next) propose a fix.</p>
+            <p class="panel-sub">Point the agent at a repo and a failing command. It will spin up an isolated Sandcovery sandbox, reproduce the issue, fix it, and publish the verified change as a pull request.</p>
           </div>
         </div>
 
         <form id="run-form" class="form">
           <label class="field">
             <span class="label">Repository URL</span>
-            <input id="repo-url" type="url" class="input" placeholder="https://github.com/owner/repo.git" required />
+            <input id="repo-url" type="text" inputmode="url" autocomplete="off" class="input" value="https://github.com/rawbytedev/SandBoxed-CI-Test.git" placeholder="https://github.com/owner/repo.git" required />
             <span class="hint" id="repo-hint">Public GitHub repo (or any git URL the sandbox can clone).</span>
+            <span class="judge-note">Preloaded with the project test repo. The bundled GitHub token was generated for <code>rawbytedev/SandBoxed-CI-Test</code> only, so push and PR publishing works only there — other public repos can be reproduced but not published.</span>
           </label>
 
           <label class="field">

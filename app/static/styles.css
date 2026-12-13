@@ -258,6 +258,24 @@ body {
   border-radius: 4px;
   color: #5c6a72;
 }
+.judge-note {
+  display: block;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border: 1px solid #e8ddc6;
+  border-radius: 7px;
+  background: #fdf9f0;
+  color: #6b5a3e;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.judge-note code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  background: #f5eedf;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
 
 .form-actions {
   display: flex;
