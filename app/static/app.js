@@ -19,6 +19,9 @@
   let activeRunId = null;
   let eventSource = null;
   let knownRuns = [];
+  // Events are replayed by SSE after the snapshot is rendered; track IDs so
+  // each event is shown exactly once.
+  const renderedEventIds = new Set();
 
   function escapeHtml(str) {
     return String(str ?? '')
@@ -54,12 +57,16 @@
     try {
       const res = await fetch('/api/config');
       const cfg = await res.json();
+      const model = cfg.model ? ` · ${cfg.model}` : '';
       if (cfg.demo_mode) {
-        setProviderPill('warn', 'Demo mode (mock sandbox)');
+        setProviderPill('warn', `Demo mode (mock sandbox)${model}`);
       } else if (cfg.sandcovery_configured) {
-        setProviderPill('ok', `Sandcovery ready · ${cfg.default_slug}`);
+        setProviderPill('ok', `Sandcovery ready${model}`);
       } else {
         setProviderPill('warn', 'No sandbox key configured');
+      }
+      if (!cfg.llm_configured) {
+        setProviderPill('warn', 'No LLM API key configured');
       }
       return cfg;
     } catch (e) {
@@ -113,6 +120,7 @@
   }
 
   function clearTimeline() {
+    renderedEventIds.clear();
     timeline.innerHTML = `
       <div class="timeline-empty">
         <div class="timeline-empty-icon">⌁</div>
@@ -128,6 +136,11 @@
   }
 
   function appendEvent(evt) {
+    // Dedupe: the initial snapshot and the SSE history replay overlap.
+    if (evt.id) {
+      if (renderedEventIds.has(evt.id)) return;
+      renderedEventIds.add(evt.id);
+    }
     ensureTimelineReady();
     // Skip noisy keepalive/connect duplicates if desired; keep connect.
     const level = (evt.level || 'info').toLowerCase();

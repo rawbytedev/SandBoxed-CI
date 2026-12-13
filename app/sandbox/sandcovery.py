@@ -52,10 +52,18 @@ class SandcoveryProvider:
                 headers=self._headers(idempotency_key=idempotency_key),
                 json=json,
             )
-            resp.raise_for_status()
-            if not resp.content:
-                return {}
+        if resp.status_code >= 400:
+            # Include the response body: raise_for_status() hides it, which
+            # makes provider-side failures hard to diagnose.
+            raise RuntimeError(
+                f"Sandcovery API error {resp.status_code} on {method} {path}: {resp.text[:1000]}"
+            )
+        if not resp.content:
+            return {}
+        try:
             return resp.json()
+        except ValueError as e:
+            raise RuntimeError(f"Sandcovery returned invalid JSON on {method} {path}: {e}") from e
 
     async def create(self, *, ttl_seconds: int | None = None) -> SandboxInfo:
         payload = {
@@ -68,6 +76,8 @@ class SandcoveryProvider:
             json=payload,
             idempotency_key=f"sbci-{uuid.uuid4()}",
         )
+        if not data.get("id"):
+            raise RuntimeError(f"Sandcovery create response missing sandbox id: {str(data)[:500]}")
         return SandboxInfo(
             id=data["id"],
             provider=data.get("provider", "sandcovery"),
@@ -80,8 +90,12 @@ class SandcoveryProvider:
         if timeout_seconds is not None:
             payload["timeout_seconds"] = timeout_seconds
         data = await self._request("POST", f"/sandboxes/{sandbox_id}/exec", json=payload)
+        try:
+            exit_code = int(data.get("exit_code", -1))
+        except (TypeError, ValueError):
+            exit_code = -1
         return ExecResult(
-            exit_code=int(data.get("exit_code", -1)),
+            exit_code=exit_code,
             stdout=data.get("stdout", "") or "",
             stderr=data.get("stderr", "") or "",
             duration_ms=data.get("duration_ms"),

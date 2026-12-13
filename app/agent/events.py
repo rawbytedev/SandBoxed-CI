@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -26,6 +27,7 @@ class EventLevel(str, Enum):
 class RunEvent:
     type: str
     message: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
     ts: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     level: str = EventLevel.INFO.value
     step: str | None = None
@@ -33,6 +35,7 @@ class RunEvent:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "id": self.id,
             "type": self.type,
             "message": self.message,
             "ts": self.ts,
@@ -45,9 +48,10 @@ class RunEvent:
 class EventBus:
     """Simple per-run pub/sub for SSE clients."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_history: int = 1000) -> None:
         self._subscribers: list[asyncio.Queue[RunEvent]] = []
         self.history: list[RunEvent] = []
+        self.max_history = max_history
 
     def subscribe(self) -> asyncio.Queue[RunEvent]:
         q: asyncio.Queue[RunEvent] = asyncio.Queue()
@@ -65,5 +69,9 @@ class EventBus:
 
     async def publish(self, event: RunEvent) -> None:
         self.history.append(event)
+        # Bound memory for very long runs; drop the oldest events first.
+        overflow = len(self.history) - self.max_history
+        if overflow > 0:
+            del self.history[:overflow]
         for q in list(self._subscribers):
             await q.put(event)

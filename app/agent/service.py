@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import traceback
 import uuid
@@ -9,10 +10,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.agent.events import EventBus, EventLevel, RunEvent, RunStatus
-from app.agent.llm import GeminiClient, LLMError
+from app.agent.llm import LLMClient, LLMError
 from app.config import settings
 from app.sandbox.base import SandboxProvider
 from app.sandbox.factory import get_sandbox_provider
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -32,8 +35,12 @@ class RunState:
 class RunManager:
     """Owns runs and executes them in background tasks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_runs: int = 100) -> None:
         self.runs: dict[str, RunState] = {}
+        self.max_runs = max_runs
+        # Keep strong references to background tasks so they are not garbage
+        # collected mid-run and so failures are observable.
+        self._tasks: set[asyncio.Task[Any]] = set()
 
     def get(self, run_id: str) -> RunState | None:
         return self.runs.get(run_id)
@@ -42,6 +49,7 @@ class RunManager:
         return list(self.runs.values())
 
     async def start_run(self, *, repo_url: str, issue_text: str, command: str = "pytest -q") -> RunState:
+        self._prune_runs()
         run = RunState(
             id=f"run_{uuid.uuid4().hex[:10]}",
             status=RunStatus.QUEUED,
@@ -50,8 +58,30 @@ class RunManager:
             command=command,
         )
         self.runs[run.id] = run
-        asyncio.create_task(self._execute(run))
+        task = asyncio.create_task(self._execute(run))
+        self._tasks.add(task)
+        task.add_done_callback(self._on_task_done)
         return run
+
+    def _on_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:  # pragma: no cover - _execute already records failures
+            logger.exception("Run task crashed", exc_info=exc)
+
+    def _prune_runs(self) -> None:
+        """Drop the oldest finished runs once the in-memory limit is exceeded."""
+        if len(self.runs) < self.max_runs:
+            return
+        finished = [
+            run_id
+            for run_id, run in self.runs.items()
+            if run.status in (RunStatus.SUCCEEDED, RunStatus.FAILED)
+        ]
+        for run_id in finished[: max(0, len(self.runs) - self.max_runs + 1)]:
+            self.runs.pop(run_id, None)
 
     async def _emit(
         self,
@@ -69,7 +99,7 @@ class RunManager:
 
     def _redact(self, text: str) -> str:
         redacted = text
-        for secret in [settings.github_token, settings.gemini_api_key, settings.sandcovery_api_key]:
+        for secret in [settings.github_token, settings.api_key, settings.sandcovery_api_key]:
             if secret:
                 redacted = redacted.replace(secret, "[REDACTED]")
         return redacted
@@ -103,15 +133,19 @@ class RunManager:
         )
         if check and not res.ok:
             raise RuntimeError(f"Command failed (exit {res.exit_code}): {self._redact(shown)}\n{preview}")
-        return output, res.exit_code
+        # Always hand back redacted output: git/API errors can echo credentials.
+        return self._redact(output), res.exit_code
 
     async def _execute(self, run: RunState) -> None:
         run.status = RunStatus.RUNNING
-        provider = get_sandbox_provider()
         sandbox_id: str | None = None
+        provider: SandboxProvider | None = None
         repo_dir = "/tmp/sbci_repo"
         try:
             await self._emit(run, "Run started. Provisioning sandbox...", step="provision")
+            # Provider selection can raise (e.g. unsupported provider); keep it
+            # inside the try so the run is marked failed instead of hanging.
+            provider = get_sandbox_provider()
             sandbox = await provider.create()
             sandbox_id = sandbox.id
             run.sandbox_id = sandbox_id
@@ -137,7 +171,7 @@ class RunManager:
 
             await self._emit(run, "Cloning repository...", step="clone")
             clone_url = run.repo_url
-            display_clone = clone_cmd = None
+            display_clone: str | None = None
             # If a GitHub token is configured, use it for private/repo-scoped access (redact in logs).
             if settings.github_token and clone_url.startswith("https://github.com/"):
                 auth_url = clone_url.replace("https://github.com/", f"https://x-access-token:{settings.github_token}@github.com/", 1)
@@ -212,8 +246,9 @@ class RunManager:
                             f"cd {repo_dir} && "
                             f"git config user.name 'sandboxed-ci-bot' && "
                             f"git config user.email 'sandboxed-ci-bot@users.noreply.github.com' && "
+                            "printf '__pycache__/\n*.pyc\n.pytest_cache/\n' > .gitignore && "
                             f"git checkout -b {sh_quote('sandboxed-ci/fix-' + run.id)} && "
-                            "git add -A && "
+                            "git add -A && git reset -- __pycache__ tests/__pycache__ .pytest_cache >/dev/null 2>&1 || true && "
                             f"git commit -m {sh_quote('fix: automated repair for ' + run.id)} && "
                             f"git push {sh_quote(run.repo_url.replace('https://github.com/', 'https://x-access-token:' + settings.github_token + '@github.com/', 1))} HEAD:{sh_quote('sandboxed-ci/fix-' + run.id)}"
                         )
@@ -234,11 +269,11 @@ class RunManager:
                 await self._emit(run, run.error, type="done", level=EventLevel.ERROR, step="done", data={"status": run.status.value})
         except Exception as e:
             run.status = RunStatus.FAILED
-            run.error = str(e)
+            run.error = self._redact(str(e))
             tb = traceback.format_exc()
-            await self._emit(run, f"Run failed: {e}\n{tb[-4000:]}", type="error", level=EventLevel.ERROR, step="error", data={"traceback": tb[-8000:]})
+            await self._emit(run, f"Run failed: {run.error}\n{tb[-4000:]}", type="error", level=EventLevel.ERROR, step="error", data={"traceback": tb[-8000:]})
         finally:
-            if sandbox_id:
+            if sandbox_id and provider is not None:
                 try:
                     await self._emit(run, f"Cleaning up sandbox {sandbox_id}...", step="cleanup")
                     await provider.destroy(sandbox_id)
@@ -282,17 +317,17 @@ class RunManager:
         reproduction_output: str,
         context: str,
     ) -> dict[str, Any]:
-        if not settings.gemini_api_key:
+        if not settings.api_key:
             await self._emit(
                 run,
-                "GEMINI_API_KEY not configured; skipping LLM fix step. (Reproduction was captured.)",
+                "LLM API key is not configured (set API_KEY in .env); skipping fix step. (Reproduction was captured.)",
                 level=EventLevel.ERROR,
                 step="fix",
             )
-            return {"status": "skipped", "reason": "missing_gemini_api_key"}
+            return {"status": "skipped", "reason": "missing_api_key"}
 
         try:
-            client = GeminiClient()
+            client = LLMClient()
         except LLMError as e:
             await self._emit(run, f"LLM unavailable: {e}", level=EventLevel.ERROR, step="fix")
             return {"status": "skipped", "reason": str(e)}
@@ -304,7 +339,7 @@ class RunManager:
             reproduction_output=reproduction_output,
             context=context,
         )
-        await self._emit(run, f"Requesting fix proposal from Gemini ({settings.gemini_model})...", step="fix")
+        await self._emit(run, f"Requesting fix proposal from the LLM ({client.model})...", step="fix")
         try:
             resp = await client.generate(prompt, temperature=0.1, max_output_tokens=2400)
         except Exception as e:
@@ -348,7 +383,7 @@ class RunManager:
             wrapped = f"cd {repo_dir} && {cmd}"
             out, code = await self._run_cmd(run, provider, sandbox_id, wrapped, step="fix", timeout=180, check=False)
             if code != 0:
-                return {"status": "failed", "error": f"fix_command_failed:{i}", "analysis": analysis, "failed_command": cmd, "output": (out or '')[-2000]}
+                return {"status": "failed", "error": f"fix_command_failed:{i}", "analysis": analysis, "failed_command": cmd, "output": (out or '')[-2000:]}
 
         # Show diff for visibility.
         await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && (git diff --stat && echo '---' && git diff | sed -n '1,240p') || true", step="fix", timeout=60, check=False)

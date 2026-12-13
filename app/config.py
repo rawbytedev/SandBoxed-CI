@@ -11,9 +11,10 @@ class Settings(BaseSettings):
     sandcovery_slug: str = "sandcovery/2x4:cheapest"
     sandcovery_ttl_seconds: int = 600
 
-    # LLM
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.0-flash"
+    # LLM. Provider-agnostic names on purpose: the concrete model default lives
+    # in the model client (app/agent/llm.py), not in the environment.
+    api_key: str = ""
+    model: str = ""
 
     # GitHub
     github_token: str = ""

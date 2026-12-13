@@ -2,7 +2,7 @@
 
 **SandBoxed-CI** is an autonomous CI debugging agent for the [Agent Stack 48 hackathon](https://lablab.build/ai-hackathons/agent-stack-48-ai-agents-hackathon).
 
-It takes a repository + a reproduction command (and optional bug report), spins up an isolated **Sandcovery** sandbox, clones the repo, installs dependencies, runs the reproduction command, and (when Gemini is configured) asks the LLM for a minimal fix, applies it in the sandbox, and re-runs tests. Progress is streamed live to a web UI.
+It takes a repository + a reproduction command (and optional bug report), spins up an isolated **Sandcovery** sandbox, clones the repo, installs dependencies, runs the reproduction command, and (when an LLM API key is configured) asks the LLM for a minimal fix, applies it in the sandbox, and re-runs tests. Progress is streamed live to a web UI.
 
 ## What works now (MVP)
 
@@ -40,7 +40,7 @@ app/
   config.py              # env settings (pydantic-settings)
   agent/
     events.py            # RunEvent + EventBus (SSE pub/sub)
-    llm.py               # Minimal Gemini REST client
+    llm.py               # LLM REST client + DEFAULT_MODEL
     service.py           # RunManager + agent execution/fix loop
   sandbox/
     base.py              # SandboxProvider protocol + result models
@@ -76,10 +76,12 @@ Required for real sandbox runs:
 
 - `SANDCOVERY_API_KEY` (from https://www.sandcovery.com)
 
-Optional (for upcoming milestones):
+Optional / required for the fix loop:
 
-- `GEMINI_API_KEY` (LLM patch generation / fix loop)
-- `GITHUB_TOKEN` (push branch / open PR)
+- `API_KEY` — LLM API key used by the fix loop (provider-agnostic name)
+- `MODEL` — *optional* override. The default model (`DEFAULT_MODEL`) is defined
+  directly in `app/agent/llm.py`, so you normally do not set this.
+- `GITHUB_TOKEN` — push the fix branch / open a PR (needs contents: write)
 
 If no `SANDCOVERY_API_KEY` is set, the app falls back to **demo mode** (mock sandbox) so the UI/flow can be developed without consuming credits.
 
@@ -95,6 +97,13 @@ python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 Open http://localhost:8000
+
+### 4) Tests
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q tests
+```
 
 ## Why `uvicorn ...` may fail but `python -m uvicorn ...` works
 

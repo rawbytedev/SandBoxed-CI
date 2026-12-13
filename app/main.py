@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from app.agent.llm import resolve_model
 from app.agent.service import run_manager
 from app.config import settings
 from app.sandbox.factory import get_sandbox_provider
@@ -20,19 +22,41 @@ STATIC_DIR = BASE_DIR / "static"
 
 app = FastAPI(title="SandBoxed-CI", version="0.1.0", description="Autonomous CI bug reproduction & fix agent")
 
+# No cookie/auth state is used, so credentials are not needed. Combining a
+# wildcard origin with allow_credentials=True is invalid per the CORS spec.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+def _demo_mode() -> bool:
+    return (
+        settings.demo_mode
+        or (settings.sandbox_provider or "").lower() == "mock"
+        or not bool(settings.sandcovery_api_key)
+    )
+
+
 class RunRequest(BaseModel):
     repo_url: str = Field(..., min_length=1, description="Public Git repository URL")
     issue_text: str = Field("", description="Bug report / issue description")
-    command: str = Field("pytest -q", description="Test command to reproduce the issue")
+    command: str = Field("pytest -q", min_length=1, description="Test command to reproduce the issue")
+
+    @field_validator("repo_url")
+    @classmethod
+    def _validate_repo_url(cls, value: str) -> str:
+        value = value.strip()
+        # Only allow git transports the sandbox can actually clone. This also
+        # rejects odd schemes (file://, etc.) before they reach a shell.
+        if value.startswith(("https://", "http://", "ssh://", "git://")):
+            return value
+        if re.match(r"^[^@\s]+@[^:\s]+:.+$", value):  # git@host:owner/repo.git
+            return value
+        raise ValueError("repo_url must be an http(s), ssh, or git URL")
 
 
 class SandboxTestRequest(BaseModel):
@@ -44,8 +68,8 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "provider": settings.sandbox_provider,
-        "demo_mode": settings.demo_mode or not bool(settings.sandcovery_api_key),
-        "model": settings.gemini_model,
+        "demo_mode": _demo_mode(),
+        "model": resolve_model(),
     }
 
 
@@ -55,9 +79,10 @@ async def config() -> dict[str, Any]:
     return {
         "sandbox_provider": settings.sandbox_provider,
         "sandcovery_configured": bool(settings.sandcovery_api_key),
-        "gemini_configured": bool(settings.gemini_api_key),
+        "llm_configured": bool(settings.api_key),
         "github_configured": bool(settings.github_token),
-        "demo_mode": settings.demo_mode or not bool(settings.sandcovery_api_key),
+        "demo_mode": _demo_mode(),
+        "model": resolve_model(),
         "default_slug": settings.sandcovery_slug,
         "default_ttl_seconds": settings.sandcovery_ttl_seconds,
     }
