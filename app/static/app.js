@@ -206,27 +206,42 @@
     }
 
     // Subscribe for live updates.
-    eventSource = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
-    eventSource.onmessage = (e) => {
+    const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+    eventSource = source;
+    source.onmessage = (e) => {
+      if (eventSource !== source) return; // superseded by a newer run selection
       try {
         const evt = JSON.parse(e.data);
-        // Avoid duplicating history we already rendered: only append if new timestamp+message isn't last.
         appendEvent(evt);
         // Update meta/status opportunistically.
         if (evt.data && evt.data.sandbox_id) {
           metaSandbox.textContent = evt.data.sandbox_id;
         }
-        if (evt.type === 'done' || evt.type === 'stream_end') {
+        if (evt.type === 'done') {
           refreshRuns();
           if (evt.data && evt.data.status) setStatusBadge(evt.data.status);
+        }
+        if (evt.type === 'stream_end') {
+          // Terminal event: close explicitly. Otherwise EventSource
+          // auto-reconnects and replays the finished run forever.
+          refreshRuns();
+          closeEventSource();
         }
       } catch (err) {
         // ignore parse errors (keepalives are comments, not messages)
       }
     };
-    eventSource.onerror = () => {
-      // Let browser retry; but also refresh status.
-      refreshRuns();
+    source.onerror = async () => {
+      if (eventSource !== source) return;
+      // Transient errors reconnect automatically; refresh status while waiting.
+      await refreshRuns();
+      if (eventSource !== source) return;
+      // If the run already finished (e.g. the terminal event was missed),
+      // stop the reconnect loop.
+      const active = knownRuns.find((r) => r.id === activeRunId);
+      if (active && (active.status === 'succeeded' || active.status === 'failed')) {
+        closeEventSource();
+      }
     };
   }
 

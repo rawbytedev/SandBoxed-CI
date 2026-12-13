@@ -140,8 +140,16 @@ async def stream_run_events(run_id: str, request: Request) -> StreamingResponse:
 
     async def event_gen():
         try:
-            # Initial snapshot status
-            yield _sse({"type": "status", "message": f"Connected to run {run.id}", "level": "info", "step": "connect", "data": {"status": run.status.value}})
+            # Initial snapshot status. Stable id so client-side dedupe keeps a
+            # reconnect from appending a new "Connected..." line every time.
+            yield _sse({
+                "id": f"connect-{run.id}",
+                "type": "status",
+                "message": f"Connected to run {run.id}",
+                "level": "info",
+                "step": "connect",
+                "data": {"status": run.status.value},
+            })
             while True:
                 if await request.is_disconnected():
                     break

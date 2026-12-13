@@ -30,7 +30,12 @@ class LLMResponse:
 
 def resolve_model(explicit: str | None = None) -> str:
     """Resolve the model name: explicit argument -> env override -> client default."""
-    return (explicit or settings.model or DEFAULT_MODEL).strip()
+    model = (explicit or settings.model or DEFAULT_MODEL).strip()
+    # Model IDs never contain whitespace. A display name pasted into MODEL
+    # (e.g. "Gemini 3.8 Flash") would build an invalid URL, so fall back.
+    if not model or any(ch.isspace() for ch in model):
+        return DEFAULT_MODEL
+    return model
 
 
 class LLMClient:

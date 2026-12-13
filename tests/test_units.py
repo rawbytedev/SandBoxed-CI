@@ -20,6 +20,13 @@ def test_resolve_model_default_and_override(monkeypatch):
     assert resolve_model("explicit-model") == "explicit-model"
 
 
+def test_resolve_model_ignores_display_names(monkeypatch):
+    monkeypatch.setattr(settings, "model", "Gemini 3.8 Flash")
+    assert resolve_model() == DEFAULT_MODEL
+    monkeypatch.setattr(settings, "model", "  ")
+    assert resolve_model() == DEFAULT_MODEL
+
+
 def test_llm_client_requires_api_key(monkeypatch):
     monkeypatch.setattr(settings, "api_key", "")
     with pytest.raises(LLMError):
