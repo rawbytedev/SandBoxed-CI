@@ -63,6 +63,7 @@ class SandboxTestRequest(BaseModel):
     command: str = Field("echo hello && uname -a && git --version || true", description="Command to run in sandbox")
 
 
+@app.get("/health")
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     return {

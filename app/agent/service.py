@@ -345,6 +345,13 @@ class RunManager:
         except Exception as e:
             await self._emit(run, f"LLM request failed: {e}", level=EventLevel.ERROR, step="fix")
             return {"status": "failed", "error": f"LLM request failed: {e}"}
+        if resp.model and resp.model != client.model:
+            await self._emit(
+                run,
+                f"Primary model {client.model} unavailable/out of quota; used fallback {resp.model}.",
+                level=EventLevel.INFO,
+                step="fix",
+            )
 
         plan = _parse_fix_plan(resp.text)
         analysis = plan.get("analysis") or "(no analysis provided)"
@@ -404,8 +411,8 @@ class RunManager:
             await self._run_cmd(run, provider, sandbox_id, bootstrap, step="verify", timeout=300, check=False)
             out, code = await self._run_cmd(run, provider, sandbox_id, f"cd {repo_dir} && python3 -m pytest -q", step="verify", timeout=300, check=False)
         if code == 0:
-            return {"status": "fixed", "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000:]}
-        return {"status": "failed", "error": "tests_still_failing", "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000:]}
+            return {"status": "fixed", "model": resp.model, "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000:]}
+        return {"status": "failed", "error": "tests_still_failing", "model": resp.model, "analysis": analysis, "commands": commands, "verify_output": (out or '')[-4000:]}
 
 
 def _build_fix_prompt(*, repo_url: str, issue_text: str, command: str, reproduction_output: str, context: str) -> str:

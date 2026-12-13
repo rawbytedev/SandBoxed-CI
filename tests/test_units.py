@@ -33,6 +33,12 @@ def test_llm_client_requires_api_key(monkeypatch):
         LLMClient()
 
 
+def test_llm_candidates_order_and_dedupe(monkeypatch):
+    monkeypatch.setattr(settings, "api_key", "test-key")
+    client = LLMClient(model="primary", fallback_models=("fallback", "primary", "other"))
+    assert client.candidates() == ["primary", "fallback", "other"]
+
+
 def test_empty_response_diagnostic():
     assert _diagnostic({}) == "no candidates"
     data = {
